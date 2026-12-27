@@ -66,7 +66,7 @@ pip install -e "ml[train,pose,data,dev]"
 
 For turnkey cloud GPU runs, open [notebooks/train_isl_l3_colab.ipynb](notebooks/train_isl_l3_colab.ipynb) (`ml/notebooks/train_isl_l3_colab.ipynb`):
 
-1. Select a **T4 / L4 / A10G** GPU runtime and explicitly set `TRACK = "commercial"` (default) or `TRACK = "research_nc"`.
+1. Select a **T4 / L4 / A10G** GPU runtime (if `torch.cuda.is_available()` is `False` or `PyTorch +cpu` is attached, use **Runtime -> Disconnect and delete runtime -> Reconnect**) and explicitly set `TRACK = "commercial"` (default) or `TRACK = "research_nc"`.
 2. Install `packages/pipeline[pose]` + `ml[train,pose,data]`, run the provenance wall & dry-run checks before any download/training, and optionally pull a starter CC BY 4.0 `AI4Bharat/INCLUDE` zip.
 3. **Secrets reminder:** Store any gated Hugging Face token in **Colab Secrets** under the key `HF_TOKEN` (the notebook reads it via `google.colab.userdata.get("HF_TOKEN")` without printing it) — never paste tokens directly into notebook cells or commit them.
 
@@ -76,9 +76,11 @@ These are planning heuristics (not measured benchmarks):
 
 | Stage | Approximate Scale | Precision | Batch Size / Seq | Recommended Single GPU |
 | :--- | :--- | :--- | :--- | :--- |
-| Stage 1 — `DisentangledPoseVQVAE` | ~18–25M params (4 codebooks, K=512) | `bf16` / `fp16` | `B=32`, `T=128` | 1× T4 (16 GB) or L4/A10G/RTX 3090/4090 (24 GB) |
-| Stage 2 — `GlossToPoseTransformer` | ~30–50M params (`d_model=512`, 4E+6D) | `bf16` / `fp16` | `B=16`, `T_latent=64` | 1× A10G / RTX 3090 / RTX 4090 (24 GB); T4 (16 GB) with smaller batch |
-| Full `glosl-isl` pretraining (126k+ clips, `research_nc`) | Same models, longer schedule | `bf16` | `B=32–64`, `T=256` | 1× A100 (40/80 GB) recommended for faster epochs |
+| Stage 1 — `DisentangledPoseVQVAE` | ~18–25M params (4 codebooks, K=512) | `fp16` (`GradScaler`, default) / `bf16` | `B=32`, `T=128` | 1× T4 (16 GB, `--precision fp16`) or L4/A10G/RTX 3090/4090 (24 GB) |
+| Stage 2 — `GlossToPoseTransformer` | ~30–50M params (`d_model=512`, 4E+6D) | `fp16` (`GradScaler`) / `bf16` | `B=16`, `T_latent=64` | 1× A10G / RTX 3090 / RTX 4090 (24 GB); T4 (16 GB) with `--precision fp16` and smaller batch |
+| Full `glosl-isl` pretraining (126k+ clips, `research_nc`) | Same models, longer schedule | `bf16` (or `fp16` on T4) | `B=32–64`, `T=256` | 1× A100 (40/80 GB) recommended for faster epochs |
+
+> **Turing T4 precision note:** Use `--precision fp16` on NVIDIA T4 GPUs (enabled with `GradScaler` by default in `train_vqvae`). Both trainers also check `torch.cuda.is_bf16_supported()` and automatically fall back from `bf16` to `fp16` (with `GradScaler`) when native `bf16` is unavailable.
 
 ## Usage Commands
 
@@ -91,6 +93,9 @@ python -m isl_ml.provenance --track commercial --manifest data/lexicon/manifest.
 # Dry-run Stage-1 VQ-VAE config + exact analytical parameter counts
 python -m isl_ml.vqvae --dry-run
 
+# Dry-run Stage-1 trainer (module or script `isl-ml-train-vqvae`) with provenance wall
+python -m isl_ml.train_vqvae --track commercial --data data/lexicon/manifest.example.json --out runs/comm_vqvae.pt --dry-run
+
 # Dry-run Stage-2 Transformer config + VRAM plan (no weights written)
 python -m isl_ml.gloss_to_pose --track commercial --data data/lexicon/manifest.example.json --out runs/comm_g2p.pt --dry-run
 ```
@@ -100,8 +105,18 @@ python -m isl_ml.gloss_to_pose --track commercial --data data/lexicon/manifest.e
 After importing CC BY 4.0 videos via `scripts/import_include_poses.py` into `data/lexicon/manifest.json`:
 
 ```bash
-# Stage 1: train your DisentangledPoseVQVAE and write runs/comm_vqvae.pt + runs/comm_vqvae.pt.meta.json
+# Stage 1: train DisentangledPoseVQVAE -> writes runs/comm_vqvae.pt + runs/comm_vqvae.pt.meta.json
+# (also available as console script: `isl-ml-train-vqvae`)
+python -m isl_ml.train_vqvae \
+  --track commercial \
+  --data data/lexicon/manifest.json \
+  --out runs/comm_vqvae.pt \
+  --epochs 30 \
+  --batch-size 16 \
+  --precision fp16
+
 # Stage 2: train GlossToPoseTransformer against the commercial-safe Stage-1 checkpoint
+# (on Turing T4, use --precision fp16; automatic bf16 -> fp16 fallback with GradScaler is also built in)
 python -m isl_ml.gloss_to_pose \
   --track commercial \
   --data data/lexicon/manifest.json \
@@ -109,7 +124,7 @@ python -m isl_ml.gloss_to_pose \
   --out runs/comm_g2p.pt \
   --epochs 60 \
   --batch-size 16 \
-  --precision bf16
+  --precision fp16
 ```
 
 ### 3. Research-only track (`pedroodb/glosl-isl`, `CC BY-NC 4.0`)
@@ -125,7 +140,17 @@ python -m isl_ml.gloss_to_pose \
   --out runs/research_glosl_g2p.pt \
   --dry-run
 
-# Train after downloading shards locally under research_nc via isl_ml.dataset.download_glosl_isl_shards(..., track="research_nc")
+# Train Stage-1 VQ-VAE after downloading shards locally under research_nc via isl_ml.dataset.download_glosl_isl_shards(..., track="research_nc")
+python -m isl_ml.train_vqvae \
+  --track research_nc \
+  --data datasets/glosl-isl \
+  --data-source glosl-isl \
+  --out runs/research_glosl_vqvae.pt \
+  --epochs 30 \
+  --batch-size 32 \
+  --precision fp16
+
+# Train Stage-2 GlossToPoseTransformer (use --precision bf16 on Ampere/Hopper A10G/A100, or --precision fp16 on T4)
 python -m isl_ml.gloss_to_pose \
   --track research_nc \
   --data datasets/glosl-isl \
@@ -134,7 +159,7 @@ python -m isl_ml.gloss_to_pose \
   --out runs/research_glosl_g2p.pt \
   --epochs 30 \
   --batch-size 32 \
-  --precision bf16
+  --precision fp16
 ```
 
 ### 4. Export decoded `(T, 1629)` sequences to `CaptionPlan` v1.0.0 JSON

@@ -537,8 +537,19 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
     )
     total_steps = max(1, args.epochs * len(loader))
     warmup_steps = min(args.warmup_steps, max(1, total_steps // 10))
-    use_amp = device.type == "cuda" and args.precision in {"bf16", "fp16"}
-    amp_dtype = torch.bfloat16 if args.precision == "bf16" else torch.float16
+    effective_precision = args.precision
+    if device.type == "cuda" and effective_precision == "bf16" and not torch.cuda.is_bf16_supported():
+        print("Warning: bf16 not natively supported on this GPU; falling back to fp16 with GradScaler.")
+        effective_precision = "fp16"
+
+    use_amp = device.type == "cuda" and effective_precision in {"bf16", "fp16"}
+    amp_dtype = torch.bfloat16 if effective_precision == "bf16" else torch.float16
+    use_scaler = use_amp and effective_precision == "fp16"
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=use_scaler)
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
+        else torch.cuda.amp.GradScaler(enabled=use_scaler)
+    )
 
     global_step = 0
     last_loss = 0.0
@@ -571,9 +582,16 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
                 )
                 loss = out["loss"]
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
 
             step_val = float(loss.detach().item())
             epoch_loss += step_val
@@ -609,7 +627,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
                 "epochs": args.epochs,
                 "batch_size": args.batch_size,
                 "lr": args.lr,
-                "precision": args.precision,
+                "precision": effective_precision,
                 "max_frames": args.max_frames,
                 "steps": global_step,
                 "last_step_loss": round(last_loss, 6),

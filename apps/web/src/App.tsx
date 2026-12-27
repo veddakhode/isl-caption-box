@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
 import { isExportModeUrl, registerExportHook, setExportHookReady } from './exportHook.ts';
+import { LiveStreamPanel } from './LiveStreamPanel.tsx';
 import { SAMPLE_PLANS } from './samplePlans.ts';
 import {
   buildCaptionPlanOffline,
@@ -32,6 +33,7 @@ import {
   type BoxSize,
   type CaptionPlan,
 } from './types.ts';
+import type { StreamClause } from './useLiveStream.ts';
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const BOX_SIZES: BoxSize[] = ['S', 'M', 'L'];
@@ -135,6 +137,65 @@ function isCaptionPlanPayload(data: unknown): data is CaptionPlan {
   );
 }
 
+type PlanApiResult =
+  | { ok: true; plan: CaptionPlan }
+  | { ok: false; apiState: 'online' | 'offline'; notice: string };
+
+async function requestPipelinePlan(
+  text: string,
+  format: 'srt' | 'vtt' | 'text',
+  sourceLang: string,
+): Promise<PlanApiResult> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('/api/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        format,
+        source_lang: sourceLang,
+        fps: 30,
+      }),
+      signal: controller.signal,
+    });
+    if (response.ok) {
+      const payload = await response.json().catch(() => null);
+      if (isCaptionPlanPayload(payload)) {
+        return { ok: true, plan: payload };
+      }
+      return {
+        ok: false,
+        apiState: 'offline',
+        notice: 'Pipeline API returned an incompatible CaptionPlan payload — fell back to offline planner.',
+      };
+    }
+    if (response.status >= 400 && response.status < 500) {
+      const errBody = (await response.json().catch(() => null)) as { detail?: string } | null;
+      const detail = errBody?.detail ? `: ${errBody.detail}` : ` (HTTP ${response.status})`;
+      return {
+        ok: false,
+        apiState: 'online',
+        notice: `Pipeline API rejected input${detail} — fell back to offline planner.`,
+      };
+    }
+    return {
+      ok: false,
+      apiState: 'offline',
+      notice: `Pipeline API returned HTTP ${response.status} — fell back to offline planner.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      apiState: 'offline',
+      notice: 'Could not reach /api/plan — fell back to local offline planner.',
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function App() {
   const exportMode = useMemo(() => isExportModeUrl(), []);
   const stageRef = useRef<CaptionBoxStageHandle | null>(null);
@@ -173,11 +234,13 @@ export function App() {
   }>({ mode: 'builtin', name: 'Built-in Fallback Signer', error: null });
 
   const [usePipelineApi, setUsePipelineApi] = useState<boolean>(false);
+  const [showLiveStream, setShowLiveStream] = useState<boolean>(false);
   const [apiState, setApiState] = useState<'idle' | 'checking' | 'online' | 'offline'>('idle');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [plannerNotice, setPlannerNotice] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const [isRigReady, setIsRigReady] = useState<boolean>(false);
+  const planRequestSeqRef = useRef<number>(0);
 
   const exportCommand = useMemo(
     () =>
@@ -397,58 +460,30 @@ export function App() {
       return;
     }
 
+    const seq = ++planRequestSeqRef.current;
     setIsGenerating(true);
     setPlannerNotice(null);
     const parsed = parseSubtitlesOrScript(trimmed);
 
     try {
       if (usePipelineApi) {
-        const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 15000);
-        try {
-          const response = await fetch('/api/plan', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: trimmed,
-              format: parsed.format,
-              source_lang: 'auto',
-              fps: 30,
-            }),
-            signal: controller.signal,
-          });
-          if (response.ok) {
-            const payload = await response.json().catch(() => null);
-            if (isCaptionPlanPayload(payload)) {
-              setApiState('online');
-              setPlan(payload);
-              setSelectedPreset('api');
-              setIsPlaying(false);
-              videoRef.current?.pause();
-              currentTimeRef.current = 0;
-              setCurrentTime(0);
-              setPlannerNotice(
-                `Generated via live Pipeline API (${payload.source_language_label} · ${payload.translation_backend}).`,
-              );
-              return;
-            }
-            setApiState('offline');
-            setPlannerNotice('Pipeline API returned an incompatible CaptionPlan payload — fell back to offline planner.');
-          } else if (response.status >= 400 && response.status < 500) {
-            const errBody = (await response.json().catch(() => null)) as { detail?: string } | null;
-            const detail = errBody?.detail ? `: ${errBody.detail}` : ` (HTTP ${response.status})`;
-            setApiState('online');
-            setPlannerNotice(`Pipeline API rejected input${detail} — fell back to offline planner.`);
-          } else {
-            setApiState('offline');
-            setPlannerNotice(`Pipeline API returned HTTP ${response.status} — fell back to offline planner.`);
-          }
-        } catch {
-          setApiState('offline');
-          setPlannerNotice('Could not reach /api/plan — fell back to local offline planner.');
-        } finally {
-          window.clearTimeout(timer);
+        const result = await requestPipelinePlan(trimmed, parsed.format, 'auto');
+        if (seq !== planRequestSeqRef.current) return;
+        if (result.ok) {
+          setApiState('online');
+          setPlan(result.plan);
+          setSelectedPreset('api');
+          setIsPlaying(false);
+          videoRef.current?.pause();
+          currentTimeRef.current = 0;
+          setCurrentTime(0);
+          setPlannerNotice(
+            `Generated via live Pipeline API (${result.plan.source_language_label} · ${result.plan.translation_backend}).`,
+          );
+          return;
         }
+        setApiState(result.apiState);
+        setPlannerNotice(result.notice);
       }
 
       const localPlan = buildCaptionPlanOffline(trimmed, 30);
@@ -458,9 +493,65 @@ export function App() {
       currentTimeRef.current = 0;
       setCurrentTime(0);
     } finally {
-      setIsGenerating(false);
+      if (seq === planRequestSeqRef.current) {
+        setIsGenerating(false);
+      }
     }
   }, [scriptInput, usePipelineApi]);
+
+  const handleSelectStreamClause = useCallback(
+    async (clause: StreamClause) => {
+      const clauseText = clause.source_text.trim() || clause.english_text.trim();
+      if (!clauseText) return;
+
+      const seq = ++planRequestSeqRef.current;
+      setScriptInput(clauseText);
+      setPlannerNotice(null);
+      videoRef.current?.pause();
+
+      if (usePipelineApi) {
+        setIsGenerating(true);
+        const parsed = parseSubtitlesOrScript(clauseText);
+        try {
+          const result = await requestPipelinePlan(
+            clauseText,
+            parsed.format,
+            clause.source_language || 'auto',
+          );
+          if (seq !== planRequestSeqRef.current) return;
+          if (result.ok) {
+            setApiState('online');
+            setPlan(result.plan);
+            setSelectedPreset('live');
+            currentTimeRef.current = 0;
+            setCurrentTime(0);
+            setIsPlaying(true);
+            setPlannerNotice(
+              `Loaded live clause #${clause.cue_index} via Pipeline API (${result.plan.source_language_label} · ${result.plan.translation_backend}).`,
+            );
+            return;
+          }
+          setApiState(result.apiState);
+          setPlannerNotice(result.notice);
+        } finally {
+          if (seq === planRequestSeqRef.current) {
+            setIsGenerating(false);
+          }
+        }
+      }
+
+      const localPlan = buildCaptionPlanOffline(clauseText, 30);
+      setPlan(localPlan);
+      setSelectedPreset('live');
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+      setIsPlaying(true);
+      if (!usePipelineApi) {
+        setPlannerNotice(`Loaded live clause #${clause.cue_index} into studio preview (offline planner).`);
+      }
+    },
+    [usePipelineApi],
+  );
 
   const handleSubtitleUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -894,8 +985,31 @@ export function App() {
           </div>
         </section>
 
-        {/* RIGHT COLUMN: Script/Subtitle Input, Media/Avatar, Export */}
+        {/* RIGHT COLUMN: Live Stream, Script/Subtitle Input, Media/Avatar, Export */}
         <aside className="controls-column" aria-label="Studio controls">
+          {/* Toggleable Level-4 Live Stream Panel */}
+          <div className="action-row">
+            <button
+              type="button"
+              className={`btn flex-1 ${showLiveStream ? 'btn--primary' : 'btn--secondary'}`}
+              onClick={() => setShowLiveStream((prev) => !prev)}
+              aria-expanded={showLiveStream}
+              aria-controls="live-stream-panel-region"
+            >
+              <Radio size={14} aria-hidden="true" />
+              <span>{showLiveStream ? 'Hide Live Stream' : 'Live Stream (L4)'}</span>
+            </button>
+          </div>
+          {showLiveStream && (
+            <div id="live-stream-panel-region">
+              <LiveStreamPanel
+                onSelectClause={(clause) => {
+                  void handleSelectStreamClause(clause);
+                }}
+              />
+            </div>
+          )}
+
           {/* Language Presets */}
           <div className="panel">
             <div className="panel-head">

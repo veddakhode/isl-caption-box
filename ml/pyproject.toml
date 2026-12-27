@@ -69,6 +69,7 @@ all = [
 
 [project.scripts]
 isl-ml-provenance = "isl_ml.provenance:main"
+isl-ml-train-vqvae = "isl_ml.train_vqvae:main"
 isl-ml-train = "isl_ml.gloss_to_pose:main"
 isl-ml-export-plan = "isl_ml.export_to_plan:main"
 
