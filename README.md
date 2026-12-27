@@ -12,6 +12,26 @@ Paste a script or `.srt`/`.vtt` subtitles (or stream live captions) in **English
 
 ---
 
+## Visual Showcase
+
+| Hand Clarity **ON** *(Deaf-friendly contrast)* | Hand Clarity **OFF** *(Original white shirt)* | Frameless Export Mode (`?export=1`) |
+| :---: | :---: | :---: |
+| ![VRM 1.0 signer with Hand Clarity contrast shader ON](docs/media/vrm-hand-clarity-on.png) | ![VRM 1.0 signer with Hand Clarity contrast shader OFF](docs/media/vrm-hand-clarity-off.png) | ![Frameless portrait ?export=1 overlay capture mode](docs/media/export-mode-portrait.png) |
+| Bone-masked shader darkens torso shirt to matte slate `#283444` so handshapes & fingers pop clearly | Default white shirt before contrast tinting | Zero-chrome transparent overlay feed for Playwright + FFmpeg (`yuva420p`) |
+
+**Transparent VP9-Alpha Demo Video:** Download [`isl-overlay.webm`](https://github.com/veddakhode/isl-caption-box/releases/download/v0.2.0/isl-overlay.webm) (`480×540`, `30 fps`, `yuva420p` true VP9 alpha, `527 KiB`) from the [`v0.2.0` Release](https://github.com/veddakhode/isl-caption-box/releases/tag/v0.2.0).
+
+---
+
+## What It Does
+- **Multilingual Input (22 Scheduled Indian Languages + EN):** Detects script and language (`100%` `23/23` offline LID), pivots to English via optional `IndicTrans2 200M`, and preserves honest fallback warnings when offline.
+- **ISL-Aware Grammar:** Reorders English clauses into **Subject-Object-Verb (SOV)** with `[TIME] + [TOPIC] + S + O + V + [NEG / WH]` ordering, Non-Manual Marker tags (`topic`, `yn_question`, `wh_question`, `negation`), and greedy bigram multi-word gloss matching (`GOOD_EVENING`, `THANK_YOU`).
+- **Accessible 3D Signer Rendering (No Blender at Runtime):** Real VRM 1.0 avatar (`30/30` finger phalanges, `12/12` critical ISL NMM blendshapes), custom normalized-bone solver (no `kalidokit`), FK signing-envelope anti-clipping, tapered motion trails, and bone-masked `Hand Clarity` shirt contrast toggle.
+- **Live Streaming & Overlay Export:** Level-4 `WS /api/ws/stream` + `LiveStreamPanel` (with Web Speech API mic & HTTP fallback) plus Playwright/FFmpeg transparent `.webm` / `.mov` overlay exporters (`export_overlay.mjs`, `stream_overlay.mjs`).
+- **Strict Commercial-Safe & Deaf-Governance Guardrails:** Hard `commercial` vs `research_nc` provenance firewall (`ml/isl_ml/provenance.py`), fail-closed signer consent-revocation ledger (`qa_governance.py`), 5-dimension Deaf-interpreter QA rubric (`>= 4.2/5.0` target), and high-stakes medical/legal/emergency CDI disclaimers.
+
+---
+
 ## Verified Milestone Snapshot (L1 → L5)
 
 | Level | Focus | Status | Verified Evidence |
