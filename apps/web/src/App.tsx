@@ -5,18 +5,22 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
   FileJson,
   FileText,
   Film,
   GripHorizontal,
+  Languages,
   Pause,
   Play,
+  Radio,
   RotateCcw,
+  Share2,
+  SlidersHorizontal,
   Sparkles,
   Upload,
   UserRound,
   AlertTriangle,
-  Radio,
 } from 'lucide-react';
 import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
 import { isExportModeUrl, registerExportHook, setExportHookReady } from './exportHook.ts';
@@ -34,6 +38,8 @@ import {
   type CaptionPlan,
 } from './types.ts';
 import type { StreamClause } from './useLiveStream.ts';
+
+type InspectorTab = 'script' | 'live' | 'avatar' | 'export';
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const BOX_SIZES: BoxSize[] = ['S', 'M', 'L'];
@@ -234,7 +240,7 @@ export function App() {
   }>({ mode: 'builtin', name: 'Built-in Fallback Signer', error: null });
 
   const [usePipelineApi, setUsePipelineApi] = useState<boolean>(false);
-  const [showLiveStream, setShowLiveStream] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<InspectorTab>('script');
   const [apiState, setApiState] = useState<'idle' | 'checking' | 'online' | 'offline'>('idle');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [plannerNotice, setPlannerNotice] = useState<string | null>(null);
@@ -700,6 +706,8 @@ export function App() {
         : `${avatarStatus.name} · VRM ${avatarVersionLabel} (loaded locally — verify model license before redistribution)`
       : 'Offline built-in articulated fallback signer (no VRM loaded)';
 
+  const progressPct = plan.duration_sec > 0 ? Math.min(100, Math.max(0, (currentTime / plan.duration_sec) * 100)) : 0;
+
   return (
     <div className="studio-shell">
       <header className="studio-header">
@@ -707,16 +715,20 @@ export function App() {
           <div className="brand-mark" aria-hidden="true">
             <Sparkles size={16} />
           </div>
-          <div>
-            <h1 className="brand-title">ISL Caption Box Studio</h1>
+          <div className="brand-copy">
+            <div className="brand-title-row">
+              <h1 className="brand-title">ISL Caption Box Studio</h1>
+              <span className="version-chip">v{plan.version}</span>
+            </div>
             <p className="brand-subtitle">
-              Three.js + @pixiv/three-vrm · Zero Blender at runtime · CaptionPlan v{plan.version}
+              Real-time VRM 1.0 sign captioning · 22 scheduled Indic languages · Zero Blender at runtime
             </p>
           </div>
         </div>
 
         <div className="header-badges">
           <span className="pill-badge pill-badge--teal">
+            <span className="status-dot status-dot--teal" aria-hidden="true" />
             {plan.source_language_label}
           </span>
           <span className="pill-badge pill-badge--muted">
@@ -729,11 +741,21 @@ export function App() {
       </header>
 
       <main className="studio-grid">
-        {/* LEFT COLUMN: Stage + Transport */}
+        {/* LEFT COLUMN: Cinema Stage + Transport Dock + Timeline Inspector */}
         <section className="stage-column" aria-label="Caption box preview stage">
           <div
             className={`stage-viewport ${videoUrl ? 'has-video' : ''}`}
           >
+            <div className="stage-hud-top" aria-hidden="true">
+              <span className="stage-hud-pill">
+                <span className="status-dot status-dot--live" />
+                {isPlaying ? 'PLAYING' : isRigReady ? 'READY' : 'LOADING RIG'}
+              </span>
+              <span className="stage-hud-pill stage-hud-pill--mono">
+                {plan.fps} fps · {formatClock(plan.duration_sec)} · {plan.cues.length} cues
+              </span>
+            </div>
+
             {videoUrl && (
               <video
                 ref={handleVideoRef}
@@ -790,6 +812,7 @@ export function App() {
               </div>
             ) : (
               <div className="stage-centered">
+                <div className="stage-spotlight" aria-hidden="true" />
                 <div className="stage-checkerboard" aria-hidden="true" />
                 <CaptionBoxStage
                   ref={stageRef}
@@ -815,122 +838,138 @@ export function App() {
             )}
           </div>
 
-          {/* Transport Bar */}
-          <div className="transport-bar">
-            <div className="transport-buttons">
-              <button
-                type="button"
-                className="btn btn--primary btn--icon"
-                onClick={handlePlayPause}
-                aria-label={isPlaying ? 'Pause playback' : 'Play caption box'}
-              >
-                {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-                <span>{isPlaying ? 'Pause' : 'Play'}</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn--ghost btn--icon"
-                onClick={handleReset}
-                aria-label="Reset to start"
-              >
-                <RotateCcw size={15} />
-              </button>
-            </div>
+          {/* Floating Transport Dock */}
+          <div className="transport-dock">
+            <div className="transport-bar">
+              <div className="transport-buttons">
+                <button
+                  type="button"
+                  className="btn btn--primary btn--play"
+                  onClick={handlePlayPause}
+                  aria-label={isPlaying ? 'Pause playback' : 'Play caption box'}
+                >
+                  {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  onClick={handleReset}
+                  aria-label="Reset to start"
+                  title="Reset to start"
+                >
+                  <RotateCcw size={15} />
+                </button>
+              </div>
 
-            <div className="scrubber-wrap">
-              <span className="mono-time">{formatClock(currentTime)}</span>
-              <input
-                type="range"
-                min={0}
-                max={plan.duration_sec}
-                step={0.01}
-                value={Math.min(currentTime, plan.duration_sec)}
-                onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
-                className="scrubber"
-                aria-label="Seek timeline"
-              />
-              <span className="mono-time mono-time--dim">{formatClock(plan.duration_sec)}</span>
-            </div>
+              <div className="scrubber-wrap">
+                <span className="mono-time">{formatClock(currentTime)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={plan.duration_sec}
+                  step={0.01}
+                  value={Math.min(currentTime, plan.duration_sec)}
+                  onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
+                  className="scrubber"
+                  style={{ '--progress': `${progressPct}%` } as React.CSSProperties}
+                  aria-label="Seek timeline"
+                />
+                <span className="mono-time mono-time--dim">{formatClock(plan.duration_sec)}</span>
+              </div>
 
-            <div className="transport-options">
-              <label className="sr-only" htmlFor="speed-select">Playback speed</label>
-              <select
-                id="speed-select"
-                className="compact-select"
-                value={playbackRate}
-                onChange={(e) => handleSpeedChange(Number.parseFloat(e.target.value))}
-                aria-label="Playback speed"
-              >
-                {SPEEDS.map((sp) => (
-                  <option key={sp} value={sp}>{sp}x</option>
-                ))}
-              </select>
+              <div className="transport-options">
+                <label className="sr-only" htmlFor="speed-select">Playback speed</label>
+                <select
+                  id="speed-select"
+                  className="compact-select"
+                  value={playbackRate}
+                  onChange={(e) => handleSpeedChange(Number.parseFloat(e.target.value))}
+                  aria-label="Playback speed"
+                >
+                  {SPEEDS.map((sp) => (
+                    <option key={sp} value={sp}>{sp}x</option>
+                  ))}
+                </select>
 
-              <div className="segmented" role="group" aria-label="Caption box size">
-                {BOX_SIZES.map((sz) => (
-                  <button
-                    key={sz}
-                    type="button"
-                    className={`seg-btn ${boxSize === sz ? 'is-active' : ''}`}
-                    onClick={() => setBoxSize(sz)}
-                  >
-                    {sz}
-                  </button>
-                ))}
+                <div className="segmented" role="group" aria-label="Caption box size">
+                  {BOX_SIZES.map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      className={`seg-btn ${boxSize === sz ? 'is-active' : ''}`}
+                      onClick={() => setBoxSize(sz)}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="toggle-strip">
-            <label className="toggle-chip">
-              <input type="checkbox" checked={showGloss} onChange={(e) => setShowGloss(e.target.checked)} />
-              <span>ISL Gloss</span>
-            </label>
-            <label className="toggle-chip">
-              <input type="checkbox" checked={showNmm} onChange={(e) => setShowNmm(e.target.checked)} />
-              <span>NMM Badges</span>
-            </label>
-            <label className="toggle-chip">
-              <input
-                type="checkbox"
-                checked={showMotionTrails}
-                onChange={(e) => setShowMotionTrails(e.target.checked)}
-              />
-              <span>Motion Trails</span>
-            </label>
-            <label className="toggle-chip">
-              <input
-                type="checkbox"
-                checked={handClarityMode}
-                onChange={(e) => setHandClarityMode(e.target.checked)}
-              />
-              <span>Hand Clarity</span>
-            </label>
-            {videoUrl && (
-              <label className="toggle-chip">
-                <input type="checkbox" checked={pipEnabled} onChange={(e) => setPipEnabled(e.target.checked)} />
-                <span>Corner PiP Overlay</span>
-              </label>
-            )}
-            <span className="avatar-chip" title={avatarTooltip}>
-              <UserRound size={13} />
-              <span className="avatar-chip-name">
-                {avatarStatus.mode === 'vrm'
-                  ? `${avatarStatus.name} · VRM ${avatarVersionLabel}`
-                  : 'Built-in Fallback Signer'}
+            <div className="toggle-strip">
+              <span className="toggle-strip-label">
+                <SlidersHorizontal size={12} aria-hidden="true" />
+                Overlays
               </span>
-              {avatarStatus.mode === 'vrm' && (
-                <span className="avatar-chip-license">
-                  {isBundledDefaultAvatar ? 'Verify license' : 'Local VRM'}
-                </span>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={showGloss} onChange={(e) => setShowGloss(e.target.checked)} />
+                <span>ISL Gloss</span>
+              </label>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={showNmm} onChange={(e) => setShowNmm(e.target.checked)} />
+                <span>NMM Badges</span>
+              </label>
+              <label className="toggle-chip">
+                <input
+                  type="checkbox"
+                  checked={showMotionTrails}
+                  onChange={(e) => setShowMotionTrails(e.target.checked)}
+                />
+                <span>Motion Trails</span>
+              </label>
+              <label className="toggle-chip">
+                <input
+                  type="checkbox"
+                  checked={handClarityMode}
+                  onChange={(e) => setHandClarityMode(e.target.checked)}
+                />
+                <span>Hand Clarity</span>
+              </label>
+              {videoUrl && (
+                <label className="toggle-chip">
+                  <input type="checkbox" checked={pipEnabled} onChange={(e) => setPipEnabled(e.target.checked)} />
+                  <span>Corner PiP</span>
+                </label>
               )}
-            </span>
+              <button
+                type="button"
+                className="avatar-chip"
+                title={avatarTooltip}
+                onClick={() => setActiveTab('avatar')}
+              >
+                <UserRound size={12} />
+                <span className="avatar-chip-name">
+                  {avatarStatus.mode === 'vrm'
+                    ? avatarStatus.name
+                    : 'Built-in'}
+                </span>
+                {avatarStatus.mode === 'vrm' && (
+                  <span className="avatar-chip-license">
+                    {isBundledDefaultAvatar ? `VRM ${avatarVersionLabel}` : 'Local'}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Interactive Gloss & NMM Timeline Inspector */}
           <div className="panel inspector-panel">
             <div className="panel-head">
-              <h2>Gloss &amp; NMM Timeline Inspector</h2>
+              <div className="panel-title-group">
+                <Eye size={14} className="panel-title-icon" aria-hidden="true" />
+                <h2>Gloss &amp; NMM Timeline</h2>
+              </div>
               <span className="panel-meta">{plan.cues.length} cues · {plan.fps} fps</span>
             </div>
             <div className="cue-list">
@@ -947,7 +986,7 @@ export function App() {
                         className="cue-jump-btn"
                         onClick={() => seekTo(cue.start_sec)}
                       >
-                        <span className="cue-index">#{cue.index}</span>
+                        <span className="cue-index">#{String(cue.index).padStart(2, '0')}</span>
                         <span className="mono-time mono-time--dim">
                           {formatClock(cue.start_sec)} – {formatClock(cue.end_sec)}
                         </span>
@@ -985,23 +1024,185 @@ export function App() {
           </div>
         </section>
 
-        {/* RIGHT COLUMN: Live Stream, Script/Subtitle Input, Media/Avatar, Export */}
+        {/* RIGHT COLUMN: Tabbed Inspector Rail */}
         <aside className="controls-column" aria-label="Studio controls">
-          {/* Toggleable Level-4 Live Stream Panel */}
-          <div className="action-row">
+          <nav className="inspector-tabs" role="tablist" aria-label="Studio panels">
             <button
               type="button"
-              className={`btn flex-1 ${showLiveStream ? 'btn--primary' : 'btn--secondary'}`}
-              onClick={() => setShowLiveStream((prev) => !prev)}
-              aria-expanded={showLiveStream}
-              aria-controls="live-stream-panel-region"
+              role="tab"
+              aria-selected={activeTab === 'script'}
+              aria-controls="tab-panel-script"
+              id="tab-script"
+              className={`inspector-tab ${activeTab === 'script' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('script')}
+            >
+              <Languages size={14} aria-hidden="true" />
+              <span>Script</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'live'}
+              aria-controls="tab-panel-live"
+              id="tab-live"
+              className={`inspector-tab ${activeTab === 'live' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('live')}
             >
               <Radio size={14} aria-hidden="true" />
-              <span>{showLiveStream ? 'Hide Live Stream' : 'Live Stream (L4)'}</span>
+              <span>Live L4</span>
             </button>
-          </div>
-          {showLiveStream && (
-            <div id="live-stream-panel-region">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'avatar'}
+              aria-controls="tab-panel-avatar"
+              id="tab-avatar"
+              className={`inspector-tab ${activeTab === 'avatar' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('avatar')}
+            >
+              <UserRound size={14} aria-hidden="true" />
+              <span>Avatar</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'export'}
+              aria-controls="tab-panel-export"
+              id="tab-export"
+              className={`inspector-tab ${activeTab === 'export' ? 'is-active' : ''}`}
+              onClick={() => setActiveTab('export')}
+            >
+              <Share2 size={14} aria-hidden="true" />
+              <span>Export</span>
+            </button>
+          </nav>
+
+          {/* SCRIPT TAB */}
+          {activeTab === 'script' && (
+            <div
+              id="tab-panel-script"
+              role="tabpanel"
+              aria-labelledby="tab-script"
+              className="tab-stack"
+            >
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Demo Languages</h2>
+                  <span className="panel-meta">22 Indic via API</span>
+                </div>
+                <div className="preset-grid">
+                  {SAMPLE_PLANS.map((sample) => (
+                    <button
+                      key={sample.id}
+                      type="button"
+                      className={`preset-chip ${selectedPreset === sample.id ? 'is-active' : ''}`}
+                      onClick={() => handleSelectPreset(sample.id)}
+                    >
+                      <span className="preset-native">{sample.nativeName}</span>
+                      <span className="preset-label">{sample.chipLabel}</span>
+                    </button>
+                  ))}
+                </div>
+                <p className="helper-note">
+                  All 22 scheduled Indian languages are supported via <code>packages/pipeline</code>{' '}
+                  (IndicLID + IndicTrans2 pivot MT).
+                </p>
+              </div>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Script &amp; Subtitles</h2>
+                  <label
+                    className={`api-toggle ${apiState === 'online' ? 'is-online' : ''}`}
+                    title={
+                      apiState === 'online'
+                        ? 'Pipeline API online at http://127.0.0.1:8000'
+                        : apiState === 'checking'
+                          ? 'Checking Pipeline API health...'
+                          : apiState === 'offline'
+                            ? 'Pipeline API offline — using local planner fallback'
+                            : 'Optional FastAPI backend (http://127.0.0.1:8000)'
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={usePipelineApi}
+                      onChange={(e) => handleToggleApi(e.target.checked)}
+                    />
+                    <span
+                      className={`status-dot ${
+                        apiState === 'online'
+                          ? 'status-dot--teal'
+                          : apiState === 'offline'
+                            ? 'status-dot--amber'
+                            : 'status-dot--dim'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>Pipeline API</span>
+                  </label>
+                </div>
+
+                <textarea
+                  className="script-textarea"
+                  rows={6}
+                  value={scriptInput}
+                  onChange={(e) => setScriptInput(e.target.value)}
+                  placeholder="Paste English or Indic script, or .srt / .vtt subtitle content..."
+                  aria-label="Script or subtitle text"
+                />
+
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn btn--primary flex-1"
+                    onClick={handleGeneratePlan}
+                    disabled={isGenerating}
+                  >
+                    <Sparkles size={14} />
+                    <span>{isGenerating ? 'Planning...' : 'Generate Plan'}</span>
+                  </button>
+
+                  <label className="btn btn--secondary file-btn">
+                    <Upload size={14} />
+                    <span>.srt / .vtt</span>
+                    <input
+                      type="file"
+                      accept=".srt,.vtt,.txt"
+                      onChange={handleSubtitleUpload}
+                      hidden
+                    />
+                  </label>
+                </div>
+
+                {plannerNotice && (
+                  <div className="notice-banner notice-banner--amber" role="status">
+                    {plannerNotice}
+                  </div>
+                )}
+
+                {plan.warnings.length > 0 && (
+                  <div className="warning-list">
+                    {plan.warnings.map((w, idx) => (
+                      <p key={idx} className="warning-item">
+                        <AlertTriangle size={12} />
+                        <span>{w}</span>
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* LIVE STREAM (L4) TAB — unmounts cleanly when inactive to release WS/mic */}
+          {activeTab === 'live' && (
+            <div
+              id="tab-panel-live"
+              role="tabpanel"
+              aria-labelledby="tab-live"
+              className="tab-stack"
+            >
               <LiveStreamPanel
                 onSelectClause={(clause) => {
                   void handleSelectStreamClause(clause);
@@ -1010,231 +1211,182 @@ export function App() {
             </div>
           )}
 
-          {/* Language Presets */}
-          <div className="panel">
-            <div className="panel-head">
-              <h2>Demo Languages</h2>
-              <span className="panel-meta">22 Indic via API</span>
-            </div>
-            <div className="preset-grid">
-              {SAMPLE_PLANS.map((sample) => (
-                <button
-                  key={sample.id}
-                  type="button"
-                  className={`preset-chip ${selectedPreset === sample.id ? 'is-active' : ''}`}
-                  onClick={() => handleSelectPreset(sample.id)}
-                >
-                  <span className="preset-native">{sample.nativeName}</span>
-                  <span className="preset-label">{sample.chipLabel}</span>
-                </button>
-              ))}
-            </div>
-            <p className="helper-note">
-              All 22 scheduled Indian languages are supported via <code>packages/pipeline</code>{' '}
-              (IndicLID + IndicTrans2 pivot MT).
-            </p>
-          </div>
-
-          {/* Script / SRT / VTT Planner */}
-          <div className="panel">
-            <div className="panel-head">
-              <h2>Script / Subtitle Input</h2>
-              <label
-                className="api-toggle"
-                title={
-                  apiState === 'online'
-                    ? 'Pipeline API online at http://127.0.0.1:8000'
-                    : apiState === 'checking'
-                      ? 'Checking Pipeline API health...'
-                      : apiState === 'offline'
-                        ? 'Pipeline API offline — using local planner fallback'
-                        : 'Optional FastAPI backend (http://127.0.0.1:8000)'
-                }
+          {/* AVATAR & VIDEO TAB */}
+          {activeTab === 'avatar' && (
+            <div
+              id="tab-panel-avatar"
+              role="tabpanel"
+              aria-labelledby="tab-avatar"
+              className="tab-stack"
+            >
+              <div
+                className={`panel ${isDraggingVrm ? 'panel--drop-active' : ''}`}
+                onDragOver={handleVrmDragOver}
+                onDragLeave={handleVrmDragLeave}
+                onDrop={handleVrmDrop}
               >
-                <input
-                  type="checkbox"
-                  checked={usePipelineApi}
-                  onChange={(e) => handleToggleApi(e.target.checked)}
-                />
-                <Radio size={12} className={apiState === 'online' ? 'icon-online' : ''} />
-                <span>Use Pipeline API</span>
-              </label>
-            </div>
+                <div className="panel-head">
+                  <h2>Signer Avatar (.vrm)</h2>
+                  <span className="panel-meta">VRM 0.x &amp; 1.0</span>
+                </div>
 
-            <textarea
-              className="script-textarea"
-              rows={5}
-              value={scriptInput}
-              onChange={(e) => setScriptInput(e.target.value)}
-              placeholder="Paste English/Indic script, or SRT/VTT subtitle content..."
-              aria-label="Script or subtitle text"
-            />
+                <div className="avatar-summary-card">
+                  <div className="avatar-summary-icon" aria-hidden="true">
+                    <UserRound size={18} />
+                  </div>
+                  <div className="avatar-summary-copy">
+                    <strong>
+                      {avatarStatus.mode === 'vrm'
+                        ? avatarStatus.name
+                        : 'Built-in Fallback Signer'}
+                    </strong>
+                    <span>
+                      {avatarStatus.mode === 'vrm'
+                        ? `VRM ${avatarVersionLabel} · ${isBundledDefaultAvatar ? 'Bundled open avatar (verify license*)' : 'Local file'}`
+                        : 'Offline articulated rig active'}
+                    </span>
+                  </div>
+                </div>
 
-            <div className="action-row">
-              <button
-                type="button"
-                className="btn btn--primary"
-                onClick={handleGeneratePlan}
-                disabled={isGenerating}
-              >
-                <Sparkles size={15} />
-                <span>{isGenerating ? 'Planning...' : 'Generate Plan'}</span>
-              </button>
-
-              <label className="btn btn--secondary file-btn">
-                <Upload size={14} />
-                <span>Upload .srt / .vtt</span>
-                <input
-                  type="file"
-                  accept=".srt,.vtt,.txt"
-                  onChange={handleSubtitleUpload}
-                  hidden
-                />
-              </label>
-            </div>
-
-            {plannerNotice && (
-              <div className="notice-banner notice-banner--amber" role="status">
-                {plannerNotice}
-              </div>
-            )}
-
-            {plan.warnings.length > 0 && (
-              <div className="warning-list">
-                {plan.warnings.map((w, idx) => (
-                  <p key={idx} className="warning-item">
-                    <AlertTriangle size={12} />
-                    <span>{w}</span>
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Base Video & Custom VRM Avatar */}
-          <div
-            className={`panel ${isDraggingVrm ? 'panel--drop-active' : ''}`}
-            onDragOver={handleVrmDragOver}
-            onDragLeave={handleVrmDragLeave}
-            onDrop={handleVrmDrop}
-          >
-            <div className="panel-head">
-              <h2>Video &amp; VRM Avatar</h2>
-              <span className="panel-meta">100% local</span>
-            </div>
-
-            <div className="upload-stack">
-              <div className="upload-row">
-                <label className="btn btn--secondary file-btn flex-1">
-                  <Film size={14} />
-                  <span>{videoName ? `Video: ${videoName}` : 'Upload Base Video'}</span>
-                  <input type="file" accept="video/*" onChange={handleVideoUpload} hidden />
-                </label>
-                {videoUrl && (
-                  <button type="button" className="btn btn--ghost" onClick={handleClearVideo}>
-                    Clear
-                  </button>
-                )}
-              </div>
-
-              <div className="upload-row">
-                <label className="btn btn--secondary file-btn flex-1">
-                  <UserRound size={14} />
-                  <span>{vrmFile ? `VRM: ${vrmFile.name}` : 'Drop / Upload .vrm Avatar'}</span>
+                <label className="dropzone">
+                  <Upload size={18} className="dropzone-icon" aria-hidden="true" />
+                  <span className="dropzone-title">
+                    {vrmFile ? vrmFile.name : 'Drop a .vrm avatar or click to browse'}
+                  </span>
+                  <span className="dropzone-sub">Processed 100% locally in WebGL · ARKit 52 supported</span>
                   <input type="file" accept=".vrm" onChange={handleVrmUpload} hidden />
                 </label>
+
                 {vrmFile && (
                   <button
                     type="button"
                     className="btn btn--ghost"
                     onClick={() => setVrmFile(null)}
                   >
-                    Built-in
+                    Revert to Default Avatar
+                  </button>
+                )}
+
+                {avatarStatus.error && (
+                  <div className="notice-banner notice-banner--amber" role="alert">
+                    {avatarStatus.error} — reverted to built-in signer.
+                  </div>
+                )}
+
+                <p className="helper-note">
+                  Source CC0 avatars at{' '}
+                  <a
+                    href="https://opensourceavatars.com"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-link"
+                  >
+                    opensourceavatars.com <ExternalLink size={11} />
+                  </a>
+                  . Verify model license metadata before public or commercial redistribution.
+                </p>
+              </div>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Background Video</h2>
+                  <span className="panel-meta">PiP Preview</span>
+                </div>
+                <label className="dropzone">
+                  <Film size={18} className="dropzone-icon" aria-hidden="true" />
+                  <span className="dropzone-title">
+                    {videoName ? videoName : 'Upload a video to preview PiP overlay'}
+                  </span>
+                  <span className="dropzone-sub">Synced via requestVideoFrameCallback · Never uploaded</span>
+                  <input type="file" accept="video/*" onChange={handleVideoUpload} hidden />
+                </label>
+                {videoUrl && (
+                  <button type="button" className="btn btn--ghost" onClick={handleClearVideo}>
+                    Remove Video
                   </button>
                 )}
               </div>
             </div>
+          )}
 
-            {avatarStatus.error && (
-              <div className="notice-banner notice-banner--amber" role="alert">
-                {avatarStatus.error} — reverted to built-in signer.
+          {/* EXPORT TAB */}
+          {activeTab === 'export' && (
+            <div
+              id="tab-panel-export"
+              role="tabpanel"
+              aria-labelledby="tab-export"
+              className="tab-stack"
+            >
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Download Assets</h2>
+                  <span className="panel-meta">CaptionPlan v{plan.version}</span>
+                </div>
+                <div className="export-card-grid">
+                  <button
+                    type="button"
+                    className="export-card-btn"
+                    onClick={() =>
+                      downloadBlob(
+                        JSON.stringify(plan, null, 2),
+                        `caption-plan-${plan.source_language}.json`,
+                        'application/json',
+                      )
+                    }
+                  >
+                    <FileJson size={18} />
+                    <strong>Caption Plan JSON</strong>
+                    <span>Frames, glosses &amp; NMMs</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="export-card-btn"
+                    onClick={() =>
+                      downloadBlob(
+                        captionPlanToSrt(plan),
+                        `isl-captions-${plan.source_language}.srt`,
+                        'text/plain;charset=utf-8',
+                      )
+                    }
+                  >
+                    <FileText size={18} />
+                    <strong>SRT Subtitles</strong>
+                    <span>{plan.cues.length} timed cues</span>
+                  </button>
+                </div>
               </div>
-            )}
 
-            <p className="helper-note">
-              Loads <code>/avatars/default.vrm</code> by default when bundled (falls back cleanly to Built-in Fallback Signer when offline). Supports VRM 0.x (auto-rotated via <code>rotateVRM0</code>) and VRM 1.0 + ARKit 52 blendshapes; verify avatar license before redistribution. Source CC0 avatars at{' '}
-              <a
-                href="https://opensourceavatars.com"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-link"
-              >
-                opensourceavatars.com <ExternalLink size={11} />
-              </a>
-              .
-            </p>
-          </div>
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Transparent Video Overlay</h2>
+                  <span className="panel-meta">VP9 / HEVC alpha</span>
+                </div>
 
-          {/* Export Panel */}
-          <div className="panel">
-            <div className="panel-head">
-              <h2>Export &amp; Alpha Overlay</h2>
-              <span className="panel-meta">VP9-alpha / HEVC-alpha</span>
+                <div className="code-export-box">
+                  <code className="code-export-text">{exportCommand}</code>
+                  <button
+                    type="button"
+                    className="copy-btn"
+                    onClick={handleCopyCommand}
+                    aria-label="Copy export_overlay command"
+                    title="Copy command"
+                  >
+                    {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
+                  </button>
+                </div>
+
+                <p className="helper-note">
+                  <Download size={11} className="inline-icon" /> Uses Playwright{' '}
+                  <code>?export=1</code> (<code>omitBackground: true</code>) + FFmpeg{' '}
+                  <code>yuva420p</code> to keep crisp alpha (browser MediaRecorder drops VP9 alpha).
+                </p>
+                <p className="helper-note mono-dim">
+                  First cue timestamp: {formatSrtTime(plan.cues[0]?.start_sec ?? 0)}
+                </p>
+              </div>
             </div>
-
-            <div className="action-row">
-              <button
-                type="button"
-                className="btn btn--secondary flex-1"
-                onClick={() =>
-                  downloadBlob(
-                    JSON.stringify(plan, null, 2),
-                    `caption-plan-${plan.source_language}.json`,
-                    'application/json',
-                  )
-                }
-              >
-                <FileJson size={14} />
-                <span>Download .json</span>
-              </button>
-
-              <button
-                type="button"
-                className="btn btn--secondary flex-1"
-                onClick={() =>
-                  downloadBlob(
-                    captionPlanToSrt(plan),
-                    `isl-captions-${plan.source_language}.srt`,
-                    'text/plain;charset=utf-8',
-                  )
-                }
-              >
-                <FileText size={14} />
-                <span>Download .srt</span>
-              </button>
-            </div>
-
-            <div className="code-export-box">
-              <code className="code-export-text">{exportCommand}</code>
-              <button
-                type="button"
-                className="copy-btn"
-                onClick={handleCopyCommand}
-                aria-label="Copy export_overlay command"
-              >
-                {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
-              </button>
-            </div>
-
-            <p className="helper-note">
-              <Download size={11} className="inline-icon" /> Transparent video export uses Playwright{' '}
-              <code>?export=1</code> (<code>omitBackground: true</code>) + FFmpeg{' '}
-              <code>yuva420p</code> to preserve crisp alpha (in-browser MediaRecorder drops VP9 alpha).
-            </p>
-            <p className="helper-note mono-dim">
-              Example SRT cue timestamp: {formatSrtTime(plan.cues[0]?.start_sec ?? 0)}
-            </p>
-          </div>
+          )}
         </aside>
       </main>
     </div>
