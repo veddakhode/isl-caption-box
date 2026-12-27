@@ -1,0 +1,44 @@
+services:
+  pipeline:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.pipeline
+      args:
+        INSTALL_INDIC: "${INSTALL_INDIC:-0}"
+    environment:
+      # Optional Hugging Face token for gated IndicTrans2 access; pass via shell or untracked .env.
+      HF_TOKEN: "${HF_TOKEN:-}"
+      HF_HOME: /var/cache/huggingface
+    volumes:
+      - ../data/lexicon:/app/data/lexicon:ro
+      - ../data/models:/app/data/models:ro
+      - hf-cache:/var/cache/huggingface
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    depends_on:
+      pipeline:
+        condition: service_healthy
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    restart: unless-stopped
+
+volumes:
+  hf-cache:

@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv312/
+packages/pipeline/.venv/
+packages/pipeline/.venv312/
+venv/
+.pytest_cache/
+dist/
+build/
+
+# Node / Web
+node_modules/
+apps/web/dist/
+*.tsbuildinfo
+
+# Local data / model weights / rendered outputs (never commit gated datasets or large videos)
+data/raw/
+data/models/
+data/lexicon/*.pose
+exports/
+runs/
+*.webm
+*.mov
+*.mp4
+*.env
+.env*
+!*.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

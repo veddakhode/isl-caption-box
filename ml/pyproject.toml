@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isl-ml"
+version = "0.1.0"
+description = "MIT-licensed Level-3 neural training scaffold (Disentangled Part-Aware VQ-VAE + Gloss/NMM-Conditioned Autoregressive Transformer) for isl-caption-box"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "isl-caption-box contributors" }]
+keywords = [
+  "isl",
+  "indian-sign-language",
+  "vq-vae",
+  "sign-production",
+  "caption-plan",
+  "provenance",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+]
+# Core package intentionally has ZERO mandatory runtime dependencies so license-provenance
+# validation, config checks (`--dry-run`), and CaptionPlan metadata inspection run on any
+# Python 3.11+ machine without a GPU or PyTorch installation.
+dependencies = []
+
+[project.optional-dependencies]
+# Required for real neural training / inference.
+# GPU guidance (single-GPU fine-tuning & training):
+#   - Disentangled VQ-VAE (543-pt Holistic, batch 32, T=128):
+#       fp16/bf16 fits comfortably on 1x T4 (16 GB), L4/A10G (24 GB), or RTX 3090/4090 (24 GB).
+#   - Gloss/NMM-Conditioned Autoregressive Transformer (~25M-60M params, seq <= 256 latent steps):
+#       1x A10G / RTX 3090 / RTX 4090 (24 GB VRAM) recommended for bf16 training;
+#       1x T4 (16 GB) works with smaller batch sizes + gradient accumulation.
+#   - Large multi-signer pretraining (e.g., 126k+ research_nc glosl-isl clips):
+#       1x A10G/RTX 4090 (24 GB) minimum; 1x A100 (40/80 GB) recommended for fast epochs.
+train = [
+  "torch>=2.2",
+  "numpy>=1.26",
+]
+pose = [
+  "pose-format>=0.10",
+  "numpy>=1.26",
+]
+data = [
+  "datasets>=2.19",
+  "huggingface_hub>=0.23",
+  "numpy>=1.26",
+]
+dev = [
+  "pytest>=8.0",
+]
+all = [
+  "torch>=2.2",
+  "numpy>=1.26",
+  "pose-format>=0.10",
+  "datasets>=2.19",
+  "huggingface_hub>=0.23",
+  "pytest>=8.0",
+]
+
+[project.scripts]
+isl-ml-provenance = "isl_ml.provenance:main"
+isl-ml-train = "isl_ml.gloss_to_pose:main"
+isl-ml-export-plan = "isl_ml.export_to_plan:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["isl_ml*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

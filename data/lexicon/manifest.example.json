@@ -1,0 +1,94 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Schema example for data/lexicon/manifest.json. Paths below are illustrative only (no binary .pose files or non-commercial data are bundled in this repo).",
+  "policy": {
+    "allowed_v1_licenses": [
+      "MIT",
+      "Apache-2.0",
+      "CC0-1.0",
+      "CC BY 4.0"
+    ],
+    "non_commercial_excluded": true,
+    "fingerspelling_mode": "two_handed_isl"
+  },
+  "updated_at": "2026-01-01T00:00:00Z",
+  "datasets": {
+    "include": {
+      "license": "CC BY 4.0",
+      "commercial_safe": true,
+      "source_url": "https://zenodo.org/records/4010759",
+      "attribution": "AI4Bharat/INCLUDE (Zenodo 4010759), licensed under CC BY 4.0. Verify exact author/year citation from the downloaded Zenodo record."
+    },
+    "custom-fingerspelling": {
+      "license": "CC BY 4.0",
+      "commercial_safe": true,
+      "source_url": "local://custom-fingerspelling",
+      "attribution": "Custom two-handed ISL fingerspelling recordings with explicit native-signer consent. Replace with signer credit before redistribution."
+    }
+  },
+  "entries": [
+    {
+      "id": "include:HELLO:mvi_0001",
+      "gloss": "HELLO",
+      "label": "Hello",
+      "category": "sign",
+      "source_dataset": "include",
+      "source_url": "https://zenodo.org/records/4010759",
+      "pose_format": "pose-format-v0.1",
+      "pose_path": "poses/include/hello_mvi_0001.pose",
+      "preview_path": "previews/include/hello_mvi_0001.preview.json",
+      "fps": 25.0,
+      "frame_count": 68,
+      "duration_sec": 2.72,
+      "landmarks": {
+        "pose": 33,
+        "face": 468,
+        "left_hand": 21,
+        "right_hand": 21
+      },
+      "nmm_default": [
+        "neutral"
+      ],
+      "synonyms": [
+        "HI",
+        "NAMASTE"
+      ],
+      "license": "CC BY 4.0",
+      "commercial_safe": true,
+      "attribution": "AI4Bharat/INCLUDE (Zenodo 4010759), licensed under CC BY 4.0. Verify exact author/year citation from the downloaded Zenodo record.",
+      "handedness": "unspecified",
+      "example_only": true
+    },
+    {
+      "id": "custom-fingerspelling:A:a",
+      "gloss": "A",
+      "label": "A",
+      "symbol": "A",
+      "category": "fingerspell",
+      "source_dataset": "custom-fingerspelling",
+      "source_url": "local://custom-fingerspelling",
+      "pose_format": "pose-format-v0.1",
+      "pose_path": "poses/custom-fingerspelling/a.pose",
+      "preview_path": "previews/custom-fingerspelling/a.preview.json",
+      "fps": 30.0,
+      "frame_count": 48,
+      "duration_sec": 1.6,
+      "landmarks": {
+        "pose": 33,
+        "face": 468,
+        "left_hand": 21,
+        "right_hand": 21
+      },
+      "nmm_default": [
+        "neutral"
+      ],
+      "license": "CC BY 4.0",
+      "commercial_safe": true,
+      "attribution": "Custom two-handed ISL fingerspelling recordings with explicit native-signer consent. Replace with signer credit before redistribution.",
+      "handedness": "two_handed",
+      "signer_consent_verified": true,
+      "notes": "Two-handed ISL symbol recorded waist-up against a plain matte backdrop with ~0.5s neutral start/end rest pose.",
+      "example_only": true
+    }
+  ]
+}

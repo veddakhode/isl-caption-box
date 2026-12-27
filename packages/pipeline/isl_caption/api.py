@@ -1,0 +1,304 @@
+"""Optional FastAPI HTTP service wrapping the isl_caption pipeline."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .gloss import gloss_cue
+from .lexicon import Lexicon, is_non_commercial_license
+from .pose_io import build_plan
+from .schema import Cue, SCHEMA_VERSION
+from .streaming import StreamingSessionManager
+from .subtitles import parse_subtitles
+from .translate import (
+    is_neural_translation_available,
+    list_languages,
+    normalize_language_tag,
+    translate_texts,
+)
+
+try:
+    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel, Field
+
+    _FASTAPI_AVAILABLE = True
+
+    class PlanRequest(BaseModel):
+        text: str = Field(..., description="Plain script text, .srt, or .vtt content")
+        source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
+        format: str = Field(default="auto", description="'auto', 'srt', 'vtt', or 'text'")
+        fps: int = Field(default=30, ge=1, le=120)
+        wpm: int = Field(default=130, ge=30, le=320)
+        prefer_neural: bool = Field(default=True)
+        allow_non_commercial: bool | None = Field(default=None)
+
+    class TranslateRequest(BaseModel):
+        text: str = Field(..., description="Plain script text, .srt, or .vtt content")
+        source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
+        format: str = Field(default="auto", description="'auto', 'srt', 'vtt', or 'text'")
+        wpm: int = Field(default=130, ge=30, le=320)
+        prefer_neural: bool = Field(default=True)
+        allow_non_commercial: bool | None = Field(default=None)
+
+    class StreamChunkRequest(BaseModel):
+        session_id: str = Field(..., min_length=1, max_length=128, description="Isolated stream session identifier")
+        text: str = Field(default="", description="Partial or rolling caption text chunk")
+        timestamp_sec: float | None = Field(default=None, ge=0.0, description="Optional stream timestamp in seconds")
+        flush: bool = Field(default=False, description="Force-flush any buffered clause after ingesting text")
+        reset: bool = Field(default=False, description="Clear session buffer and overlap history before processing")
+        source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
+        wpm: int = Field(default=130, ge=30, le=320)
+        max_buffer_sec: float = Field(default=4.0, gt=0.0, le=60.0)
+        max_words: int = Field(default=16, ge=2, le=80)
+        prefer_neural: bool = Field(default=True)
+        allow_non_commercial: bool | None = Field(default=None)
+except ImportError:
+    _FASTAPI_AVAILABLE = False
+
+
+def _require_fastapi() -> None:
+    if not _FASTAPI_AVAILABLE:
+        raise ImportError(
+            "FastAPI server dependencies are not installed. "
+            "Install with: pip install -e '.[api]'"
+        )
+
+
+def create_app(
+    *,
+    lexicon_manifest: str | Path | None = None,
+    allow_non_commercial: bool = False,
+) -> Any:
+    """Create and configure the FastAPI app for local/server caption planning."""
+    _require_fastapi()
+
+    lexicon = Lexicon(
+        manifest_path=lexicon_manifest,
+        allow_non_commercial=allow_non_commercial,
+    )
+    stream_sessions = StreamingSessionManager(max_sessions=256)
+
+    def _resolve_lexicon(req_allow_nc: bool | None) -> Lexicon:
+        effective = lexicon.allow_non_commercial if req_allow_nc is None else req_allow_nc
+        if effective == lexicon.allow_non_commercial:
+            return lexicon
+        return Lexicon(
+            manifest_path=lexicon_manifest,
+            allow_non_commercial=effective,
+        )
+
+    api = FastAPI(
+        title="isl-caption-box Pipeline API",
+        version=SCHEMA_VERSION,
+        description="Multilingual Indian Sign Language (ISL) caption planning API targeting CaptionPlan v1.0.0",
+    )
+
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @api.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "schema_version": SCHEMA_VERSION,
+            "lexicon_entries": lexicon.summary()["total_entries"],
+            "local_lexicon_entries": len(lexicon.local_entries),
+            "translation_neural_available": is_neural_translation_available(),
+        }
+
+    @api.get("/api/languages")
+    def languages() -> dict[str, Any]:
+        langs = list_languages(include_alternates=True)
+        return {
+            "count": len(langs),
+            "scheduled_count": len([item for item in langs if item["scheduled"] and item["is_primary_tag"]]),
+            "languages": langs,
+        }
+
+    @api.get("/api/lexicon")
+    def get_lexicon() -> dict[str, Any]:
+        return lexicon.summary()
+
+    @api.get("/api/lexicon/{gloss}")
+    def get_lexicon_entry(gloss: str) -> dict[str, Any]:
+        entry = lexicon.get_entry(gloss)
+        if entry is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Lexicon entry not found for gloss: {gloss!r}",
+            )
+        meta = entry.to_metadata()
+        commercial_safe = not is_non_commercial_license(entry.license)
+        meta["commercial_safe"] = commercial_safe
+        meta["attribution"] = f"{entry.source_dataset} ({entry.license})"
+        return meta
+
+    @api.post("/api/translate")
+    def translate_only(payload: TranslateRequest) -> dict[str, Any]:
+        try:
+            active_lex = _resolve_lexicon(payload.allow_non_commercial)
+            _resolved_fmt, raw_cues = parse_subtitles(payload.text, fmt=payload.format, wpm=payload.wpm)
+            tr = translate_texts(
+                [cue.text for cue in raw_cues],
+                source_lang=payload.source_lang,
+                prefer_neural=payload.prefer_neural,
+            )
+            warnings: list[str] = list(tr.warnings)
+            warnings.extend(active_lex.warnings)
+
+            cues: list[Cue] = []
+            for raw_cue, eng_text in zip(raw_cues, tr.translations):
+                gloss_res = gloss_cue(
+                    eng_text,
+                    start_sec=raw_cue.start_sec,
+                    end_sec=raw_cue.end_sec,
+                    lexicon=active_lex,
+                )
+                cue = Cue(
+                    id=f"cue-{raw_cue.index:04d}",
+                    index=raw_cue.index,
+                    start_sec=raw_cue.start_sec,
+                    end_sec=raw_cue.end_sec,
+                    source_text=raw_cue.text,
+                    english_text=eng_text,
+                    gloss_tokens=gloss_res.tokens,
+                    nmm_markers=gloss_res.nmm_markers,
+                )
+                cue.validate()
+                cues.append(cue)
+
+            duration_sec = round(max((cue.end_sec for cue in cues), default=0.0), 4)
+            return {
+                "version": SCHEMA_VERSION,
+                "source_language": tr.source_language,
+                "source_language_label": tr.source_language_label,
+                "detector_backend": tr.detector_backend,
+                "translation_backend": tr.translation_backend,
+                "duration_sec": duration_sec,
+                "cues": [cue.to_dict() for cue in cues],
+                "warnings": warnings,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/stream-chunk")
+    def stream_chunk(payload: StreamChunkRequest) -> dict[str, Any]:
+        try:
+            normalized_lang = normalize_language_tag(payload.source_lang)
+            active_lex = _resolve_lexicon(payload.allow_non_commercial)
+            buf = stream_sessions.get_or_create(
+                payload.session_id,
+                source_lang=normalized_lang if normalized_lang is not None else "auto",
+                wpm=payload.wpm,
+                max_buffer_sec=payload.max_buffer_sec,
+                max_words=payload.max_words,
+                prefer_neural=payload.prefer_neural,
+                lexicon=active_lex,
+            )
+            if payload.reset:
+                buf.reset()
+                if not payload.text.strip() and not payload.flush:
+                    return {
+                        "session_id": payload.session_id,
+                        "flushed": False,
+                        "emitted": [],
+                        "pending_text": "",
+                        "pending_word_count": 0,
+                        "deduplicated_words": 0,
+                        "buffer_age_sec": 0.0,
+                    }
+
+            update = buf.push(payload.text, timestamp=payload.timestamp_sec)
+            if payload.flush:
+                flush_update = buf.flush(timestamp=payload.timestamp_sec)
+                merged = list(update.emitted) + list(flush_update.emitted)
+                return {
+                    "session_id": payload.session_id,
+                    "flushed": bool(merged),
+                    "emitted": [clause.to_dict() for clause in merged],
+                    "pending_text": flush_update.pending_text,
+                    "pending_word_count": flush_update.pending_word_count,
+                    "deduplicated_words": update.deduplicated_words,
+                    "buffer_age_sec": flush_update.buffer_age_sec,
+                }
+            return update.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/plan")
+    def create_plan(payload: PlanRequest) -> dict[str, Any]:
+        try:
+            active_lex = _resolve_lexicon(payload.allow_non_commercial)
+            plan = build_plan(
+                payload.text,
+                source_lang=payload.source_lang,
+                fmt=payload.format,
+                fps=payload.fps,
+                wpm=payload.wpm,
+                lexicon=active_lex,
+                prefer_neural=payload.prefer_neural,
+            )
+            return plan.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/subtitles")
+    async def upload_subtitles(
+        file: UploadFile = File(...),
+        source_lang: str = Form("auto"),
+        fps: int = Form(30),
+        wpm: int = Form(130),
+        prefer_neural: bool = Form(True),
+        allow_non_commercial_form: bool = Form(allow_non_commercial, alias="allow_non_commercial"),
+    ) -> dict[str, Any]:
+        raw_bytes = await file.read()
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Uploaded file must be UTF-8 encoded text.") from exc
+
+        suffix = Path(file.filename or "").suffix.lower().lstrip(".")
+        fmt = suffix if suffix in {"srt", "vtt"} else "auto"
+        try:
+            active_lex = (
+                lexicon
+                if allow_non_commercial_form == lexicon.allow_non_commercial
+                else Lexicon(
+                    manifest_path=lexicon_manifest,
+                    allow_non_commercial=allow_non_commercial_form,
+                )
+            )
+            plan = build_plan(
+                text,
+                source_lang=source_lang,
+                fmt=fmt,
+                fps=fps,
+                wpm=wpm,
+                lexicon=active_lex,
+                prefer_neural=prefer_neural,
+            )
+            return plan.to_dict()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return api
+
+
+app = create_app() if _FASTAPI_AVAILABLE else None

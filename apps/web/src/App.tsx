@@ -1,0 +1,1130 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  FileJson,
+  FileText,
+  Film,
+  GripHorizontal,
+  Pause,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Upload,
+  UserRound,
+  AlertTriangle,
+  Radio,
+} from 'lucide-react';
+import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
+import { isExportModeUrl, registerExportHook, setExportHookReady } from './exportHook.ts';
+import { SAMPLE_PLANS } from './samplePlans.ts';
+import {
+  buildCaptionPlanOffline,
+  captionPlanToSrt,
+  formatSrtTime,
+  parseSubtitlesOrScript,
+} from './subtitles.ts';
+import {
+  NMM_LABELS,
+  type BoxSize,
+  type CaptionPlan,
+} from './types.ts';
+
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const BOX_SIZES: BoxSize[] = ['S', 'M', 'L'];
+
+function formatClock(sec: number): string {
+  const s = Math.max(0, sec);
+  const m = Math.floor(s / 60);
+  const rem = Math.floor(s % 60);
+  const tenth = Math.floor((s - Math.floor(s)) * 10);
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}.${tenth}`;
+}
+
+function downloadBlob(content: string, filename: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+const DEFAULT_SCRIPT = `Hello! Welcome to accessible video captions.
+Tomorrow, where does the morning train leave?
+Do you need help right now?
+Please do not wait outside the station.`;
+
+const DEFAULT_AVATAR_URL = '/avatars/default.vrm';
+const MAX_EMBEDDED_CAPTION_LEN = 2000;
+const SOURCE_LANG_RE = /^[a-zA-Z0-9_-]{2,32}$/;
+
+function isAllowedEmbeddedOrigin(origin: string): boolean {
+  if (!origin || origin === 'null') return false;
+  if (origin === window.location.origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'chrome-extension:') return true;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') return true;
+    // Allow embedding YouTube video hosts when running inside an iframe drawer from the Chrome extension.
+    if (window.parent !== window) {
+      return (
+        host === 'youtube.com' ||
+        host.endsWith('.youtube.com') ||
+        host === 'youtube-nocookie.com' ||
+        host.endsWith('.youtube-nocookie.com') ||
+        host === 'youtu.be'
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function parseEmbeddedCaptionMessage(data: unknown): { text: string; sourceLang?: string } | null {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  if (record.type !== 'ISL_CAPTION_UPDATE') return null;
+
+  // Support both direct { type, text, source_lang? } and extension envelope { type, payload: { text, sourceLanguage? } }.
+  const payload =
+    typeof record.payload === 'object' && record.payload !== null && !Array.isArray(record.payload)
+      ? (record.payload as Record<string, unknown>)
+      : null;
+
+  const rawText = typeof record.text === 'string' ? record.text : payload && typeof payload.text === 'string' ? payload.text : '';
+  const text = rawText.trim();
+  if (!text || text.length > MAX_EMBEDDED_CAPTION_LEN) return null;
+
+  const rawLang =
+    typeof record.source_lang === 'string'
+      ? record.source_lang
+      : payload && typeof payload.sourceLanguage === 'string'
+        ? payload.sourceLanguage
+        : undefined;
+  const trimmedLang = rawLang?.trim();
+  const sourceLang = trimmedLang && SOURCE_LANG_RE.test(trimmedLang) ? trimmedLang : undefined;
+
+  return { text, sourceLang };
+}
+
+function isCaptionPlanPayload(data: unknown): data is CaptionPlan {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
+  const record = data as Record<string, unknown>;
+  return (
+    record.version === '1.0.0' &&
+    typeof record.source_language === 'string' &&
+    typeof record.source_language_label === 'string' &&
+    typeof record.translation_backend === 'string' &&
+    typeof record.fps === 'number' &&
+    Number.isFinite(record.fps) &&
+    typeof record.duration_sec === 'number' &&
+    Number.isFinite(record.duration_sec) &&
+    Array.isArray(record.cues) &&
+    Array.isArray(record.frames) &&
+    Array.isArray(record.warnings)
+  );
+}
+
+export function App() {
+  const exportMode = useMemo(() => isExportModeUrl(), []);
+  const stageRef = useRef<CaptionBoxStageHandle | null>(null);
+  const currentTimeRef = useRef<number>(0);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pipDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const lastEmbeddedKeyRef = useRef<string>('');
+  const healthCheckSeqRef = useRef<number>(0);
+
+  const [plan, setPlan] = useState<CaptionPlan>(SAMPLE_PLANS[0].plan);
+  const [selectedPreset, setSelectedPreset] = useState<string>('en');
+  const [scriptInput, setScriptInput] = useState<string>(DEFAULT_SCRIPT);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [embeddedLivePlaying, setEmbeddedLivePlaying] = useState<boolean>(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [boxSize, setBoxSize] = useState<BoxSize>('M');
+  const [showGloss, setShowGloss] = useState<boolean>(true);
+  const [showNmm, setShowNmm] = useState<boolean>(true);
+  const [showMotionTrails, setShowMotionTrails] = useState<boolean>(true);
+  const [handClarityMode, setHandClarityMode] = useState<boolean>(true);
+  const [pipEnabled, setPipEnabled] = useState<boolean>(true);
+  const [pipOffset, setPipOffset] = useState<{ x: number; y: number }>({ x: 20, y: 20 });
+
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+  const [videoName, setVideoName] = useState<string | null>(null);
+
+  const [vrmFile, setVrmFile] = useState<File | null>(null);
+  const [isDraggingVrm, setIsDraggingVrm] = useState<boolean>(false);
+  const [avatarStatus, setAvatarStatus] = useState<{
+    mode: 'builtin' | 'vrm';
+    name: string;
+    vrmVersion?: string;
+    error?: string | null;
+  }>({ mode: 'builtin', name: 'Built-in Fallback Signer', error: null });
+
+  const [usePipelineApi, setUsePipelineApi] = useState<boolean>(false);
+  const [apiState, setApiState] = useState<'idle' | 'checking' | 'online' | 'offline'>('idle');
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [plannerNotice, setPlannerNotice] = useState<string | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
+  const [isRigReady, setIsRigReady] = useState<boolean>(false);
+
+  const exportCommand = useMemo(
+    () =>
+      `node scripts/export_overlay.mjs --plan caption-plan-${plan.source_language}.json --out isl-overlay-${plan.source_language}.webm --fps ${plan.fps}`,
+    [plan.fps, plan.source_language],
+  );
+
+  // Set transparent body class cleanly for Playwright ?export=1 capture.
+  useEffect(() => {
+    if (exportMode) {
+      document.documentElement.classList.add('is-export-mode');
+      document.body.classList.add('is-export-mode');
+    } else {
+      document.documentElement.classList.remove('is-export-mode');
+      document.body.classList.remove('is-export-mode');
+    }
+  }, [exportMode]);
+
+  // Register deterministic export hook on window.__ISL_EXPORT_API__.
+  useEffect(() => {
+    const unregister = registerExportHook({
+      getDuration: () => plan.duration_sec,
+      getFps: () => plan.fps,
+      setTime: (t: number) => {
+        flushSync(() => {
+          currentTimeRef.current = t;
+          setCurrentTime(t);
+          setIsPlaying(false);
+          setEmbeddedLivePlaying((prev) => (prev ? false : prev));
+        });
+        stageRef.current?.renderTimeExact(t, true);
+      },
+      loadPlan: (nextPlan: CaptionPlan) => {
+        flushSync(() => {
+          setPlan(nextPlan);
+          setSelectedPreset('custom');
+          currentTimeRef.current = 0;
+          setCurrentTime(0);
+          setIsPlaying(false);
+          setEmbeddedLivePlaying(false);
+        });
+        stageRef.current?.renderTimeExact(0, true);
+      },
+      getState: () =>
+        stageRef.current?.getStateSnapshot() ?? {
+          ready: false,
+          timeSec: currentTimeRef.current,
+          durationSec: plan.duration_sec,
+          fps: plan.fps,
+          cueId: null,
+          activeGloss: null,
+          avatarMode: 'builtin',
+          avatarName: avatarStatus.name,
+          sourceLanguage: plan.source_language,
+          planVersion: plan.version,
+          translationBackend: plan.translation_backend,
+          exportMode,
+        },
+    });
+    setExportHookReady(isRigReady);
+    return unregister;
+  }, [plan, isRigReady, avatarStatus.name, exportMode]);
+
+  // Keep export ready flag synced cleanly.
+  useEffect(() => {
+    setExportHookReady(isRigReady);
+  }, [isRigReady]);
+
+  // Receive live caption updates from the Chrome extension's 3D iframe drawer or same-origin host.
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window && event.source !== window.parent) return;
+      if (!isAllowedEmbeddedOrigin(event.origin)) return;
+
+      const parsed = parseEmbeddedCaptionMessage(event.data);
+      if (!parsed) return;
+
+      const dedupeKey = `${parsed.sourceLang ?? ''}|${parsed.text}`;
+      if (dedupeKey === lastEmbeddedKeyRef.current) return;
+      lastEmbeddedKeyRef.current = dedupeKey;
+
+      const nextPlan = buildCaptionPlanOffline(parsed.text, 30);
+      setPlan(nextPlan);
+      setSelectedPreset('live');
+      setScriptInput(parsed.text);
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+      if (exportMode) {
+        setEmbeddedLivePlaying(true);
+      } else {
+        setIsPlaying(true);
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [exportMode]);
+
+  // Clean up object URL for uploaded video on replace/unmount.
+  useEffect(() => {
+    return () => {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+    };
+  }, [videoUrl]);
+
+  const handleVideoRef = useCallback((el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    setVideoEl((prev) => (prev === el ? prev : el));
+  }, []);
+
+  // Probe optional Python backend when toggle is flipped ON.
+  const handleToggleApi = useCallback(async (checked: boolean) => {
+    const seq = ++healthCheckSeqRef.current;
+    setUsePipelineApi(checked);
+    setPlannerNotice(null);
+    if (!checked) {
+      setApiState('idle');
+      return;
+    }
+    setApiState('checking');
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch('/api/health', { method: 'GET', signal: controller.signal });
+      if (seq !== healthCheckSeqRef.current) return;
+      if (!res.ok) {
+        setApiState('offline');
+        setPlannerNotice(`Pipeline API returned HTTP ${res.status} — using local offline planner automatically.`);
+        return;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        status?: string;
+        lexicon_entries?: number;
+        translation_neural_available?: boolean;
+      } | null;
+      if (seq !== healthCheckSeqRef.current) return;
+      if (!data || data.status !== 'ok') {
+        setApiState('offline');
+        setPlannerNotice('Endpoint at /api/health did not return a valid Pipeline API payload — using local offline planner.');
+        return;
+      }
+      setApiState('online');
+      const countText = typeof data.lexicon_entries === 'number' ? `, ${data.lexicon_entries} signs` : '';
+      const modeText = data.translation_neural_available
+        ? 'IndicTrans2 neural MT ready'
+        : 'heuristic fallback mode (neural IndicTrans2 not installed)';
+      setPlannerNotice(`Pipeline API online — ${modeText}${countText}.`);
+    } catch {
+      if (seq !== healthCheckSeqRef.current) return;
+      setApiState('offline');
+      setPlannerNotice('No backend detected at http://127.0.0.1:8000 — using local offline planner.');
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
+
+  const seekTo = useCallback(
+    (timeSec: number) => {
+      const clamped = Math.max(0, Math.min(plan.duration_sec, timeSec));
+      currentTimeRef.current = clamped;
+      setCurrentTime(clamped);
+      if (videoRef.current && videoUrl) {
+        const vDur = Number.isFinite(videoRef.current.duration) ? videoRef.current.duration : clamped;
+        videoRef.current.currentTime = Math.min(clamped, Math.max(0, vDur - 0.05));
+      }
+      stageRef.current?.renderTimeExact(clamped, true);
+    },
+    [plan.duration_sec, videoUrl],
+  );
+
+  const handlePlayPause = useCallback(() => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      videoRef.current?.pause();
+    } else {
+      if (currentTimeRef.current >= plan.duration_sec - 0.05) {
+        seekTo(0);
+      }
+      setIsPlaying(true);
+      if (videoRef.current && videoUrl) {
+        videoRef.current.playbackRate = playbackRate;
+        videoRef.current.play().catch(() => {
+          // Autoplay guard: fallback cleanly to internal clock if video refuses play.
+        });
+      }
+    }
+  }, [isPlaying, plan.duration_sec, playbackRate, seekTo, videoUrl]);
+
+  const handleReset = useCallback(() => {
+    setIsPlaying(false);
+    videoRef.current?.pause();
+    seekTo(0);
+  }, [seekTo]);
+
+  const handleSpeedChange = useCallback((rate: number) => {
+    setPlaybackRate(rate);
+    if (videoRef.current) videoRef.current.playbackRate = rate;
+  }, []);
+
+  const handleSelectPreset = useCallback((presetId: string) => {
+    const entry = SAMPLE_PLANS.find((p) => p.id === presetId);
+    if (!entry) return;
+    setSelectedPreset(presetId);
+    setPlan(entry.plan);
+    setScriptInput(entry.plan.cues.map((c) => c.source_text).join('\n'));
+    setPlannerNotice(null);
+    setIsPlaying(false);
+    videoRef.current?.pause();
+    currentTimeRef.current = 0;
+    setCurrentTime(0);
+  }, []);
+
+  const handleGeneratePlan = useCallback(async () => {
+    const trimmed = scriptInput.trim();
+    if (!trimmed) {
+      setPlannerNotice('Paste a script or upload an .srt / .vtt file first.');
+      return;
+    }
+
+    setIsGenerating(true);
+    setPlannerNotice(null);
+    const parsed = parseSubtitlesOrScript(trimmed);
+
+    try {
+      if (usePipelineApi) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 15000);
+        try {
+          const response = await fetch('/api/plan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: trimmed,
+              format: parsed.format,
+              source_lang: 'auto',
+              fps: 30,
+            }),
+            signal: controller.signal,
+          });
+          if (response.ok) {
+            const payload = await response.json().catch(() => null);
+            if (isCaptionPlanPayload(payload)) {
+              setApiState('online');
+              setPlan(payload);
+              setSelectedPreset('api');
+              setIsPlaying(false);
+              videoRef.current?.pause();
+              currentTimeRef.current = 0;
+              setCurrentTime(0);
+              setPlannerNotice(
+                `Generated via live Pipeline API (${payload.source_language_label} · ${payload.translation_backend}).`,
+              );
+              return;
+            }
+            setApiState('offline');
+            setPlannerNotice('Pipeline API returned an incompatible CaptionPlan payload — fell back to offline planner.');
+          } else if (response.status >= 400 && response.status < 500) {
+            const errBody = (await response.json().catch(() => null)) as { detail?: string } | null;
+            const detail = errBody?.detail ? `: ${errBody.detail}` : ` (HTTP ${response.status})`;
+            setApiState('online');
+            setPlannerNotice(`Pipeline API rejected input${detail} — fell back to offline planner.`);
+          } else {
+            setApiState('offline');
+            setPlannerNotice(`Pipeline API returned HTTP ${response.status} — fell back to offline planner.`);
+          }
+        } catch {
+          setApiState('offline');
+          setPlannerNotice('Could not reach /api/plan — fell back to local offline planner.');
+        } finally {
+          window.clearTimeout(timer);
+        }
+      }
+
+      const localPlan = buildCaptionPlanOffline(trimmed, 30);
+      setPlan(localPlan);
+      setSelectedPreset('custom');
+      setIsPlaying(false);
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+    } finally {
+      setIsGenerating(false);
+    }
+  }, [scriptInput, usePipelineApi]);
+
+  const handleSubtitleUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setScriptInput(text);
+    const localPlan = buildCaptionPlanOffline(text, 30);
+    setPlan(localPlan);
+    setSelectedPreset('custom');
+    setIsPlaying(false);
+    currentTimeRef.current = 0;
+    setCurrentTime(0);
+    setPlannerNotice(`Loaded ${file.name} (${localPlan.cues.length} cues detected).`);
+    e.target.value = '';
+  }, []);
+
+  const handleVideoUpload = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      const nextUrl = URL.createObjectURL(file);
+      setVideoUrl(nextUrl);
+      setVideoName(file.name);
+      setPipEnabled(true);
+      setIsPlaying(false);
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+      e.target.value = '';
+    },
+    [videoUrl],
+  );
+
+  const handleClearVideo = useCallback(() => {
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    setVideoUrl(null);
+    setVideoName(null);
+    setVideoEl(null);
+    setIsPlaying(false);
+  }, [videoUrl]);
+
+  const handleVrmUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setVrmFile(file);
+    e.target.value = '';
+  }, []);
+
+  const handleVrmDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingVrm(true);
+  }, []);
+
+  const handleVrmDragLeave = useCallback(() => {
+    setIsDraggingVrm(false);
+  }, []);
+
+  const handleVrmDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingVrm(false);
+    const file = Array.from(e.dataTransfer.files).find((f) => f.name.toLowerCase().endsWith('.vrm'));
+    if (file) {
+      setVrmFile(file);
+      setPlannerNotice(`Loaded avatar ${file.name}.`);
+    } else {
+      setPlannerNotice('Drop a .vrm humanoid avatar file to swap out the built-in signer.');
+    }
+  }, []);
+
+  const handleCopyCommand = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(exportCommand);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      setPlannerNotice('Clipboard blocked — copy the export command manually.');
+    }
+  }, [exportCommand]);
+
+  // Drag handler for PiP corner box when a base video is loaded.
+  const handlePipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!videoUrl || !pipEnabled) return;
+    pipDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pipOffset.x,
+      origY: pipOffset.y,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pipDragRef.current) return;
+    const dx = e.clientX - pipDragRef.current.startX;
+    const dy = e.clientY - pipDragRef.current.startY;
+    setPipOffset({
+      x: Math.max(8, Math.min(480, pipDragRef.current.origX - dx)),
+      y: Math.max(8, Math.min(340, pipDragRef.current.origY - dy)),
+    });
+  };
+
+  const handlePipPointerUp = () => {
+    pipDragRef.current = null;
+  };
+
+  // Export mode: frameless transparent caption box only (for Playwright omitBackground: true & extension drawer).
+  if (exportMode) {
+    return (
+      <main className="export-root">
+        <CaptionBoxStage
+          ref={stageRef}
+          plan={plan}
+          currentTimeRef={currentTimeRef}
+          isPlaying={embeddedLivePlaying}
+          playbackRate={1}
+          videoElement={null}
+          vrmFile={null}
+          exportMode
+          boxSize="M"
+          showGloss={showGloss}
+          showNmm={showNmm}
+          showMotionTrails={showMotionTrails}
+          handClarityMode={handClarityMode}
+          defaultAvatarUrl={DEFAULT_AVATAR_URL}
+          onTimeUpdate={setCurrentTime}
+          onEnded={() => {
+            setIsPlaying(false);
+            setEmbeddedLivePlaying(false);
+          }}
+          onAvatarInfoChange={setAvatarStatus}
+          onReadyChange={setIsRigReady}
+        />
+      </main>
+    );
+  }
+
+  const activeCueId =
+    plan.cues.find((c) => currentTime >= c.start_sec && currentTime <= c.end_sec)?.id ?? null;
+  const isBundledDefaultAvatar =
+    avatarStatus.mode === 'vrm' && avatarStatus.name.toLowerCase().includes('default.vrm');
+  const avatarVersionLabel = avatarStatus.vrmVersion ?? '1.0';
+  const avatarTooltip =
+    avatarStatus.mode === 'vrm'
+      ? isBundledDefaultAvatar
+        ? `${avatarStatus.name} · VRM ${avatarVersionLabel} (bundled open avatar — verify model license before commercial redistribution)`
+        : `${avatarStatus.name} · VRM ${avatarVersionLabel} (loaded locally — verify model license before redistribution)`
+      : 'Offline built-in articulated fallback signer (no VRM loaded)';
+
+  return (
+    <div className="studio-shell">
+      <header className="studio-header">
+        <div className="brand-block">
+          <div className="brand-mark" aria-hidden="true">
+            <Sparkles size={16} />
+          </div>
+          <div>
+            <h1 className="brand-title">ISL Caption Box Studio</h1>
+            <p className="brand-subtitle">
+              Three.js + @pixiv/three-vrm · Zero Blender at runtime · CaptionPlan v{plan.version}
+            </p>
+          </div>
+        </div>
+
+        <div className="header-badges">
+          <span className="pill-badge pill-badge--teal">
+            {plan.source_language_label}
+          </span>
+          <span className="pill-badge pill-badge--muted">
+            {plan.translation_backend}
+          </span>
+          <span className="pill-badge pill-badge--amber" title="Honest accuracy boundary">
+            <AlertTriangle size={12} /> Baseline Preview
+          </span>
+        </div>
+      </header>
+
+      <main className="studio-grid">
+        {/* LEFT COLUMN: Stage + Transport */}
+        <section className="stage-column" aria-label="Caption box preview stage">
+          <div
+            className={`stage-viewport ${videoUrl ? 'has-video' : ''}`}
+          >
+            {videoUrl && (
+              <video
+                ref={handleVideoRef}
+                src={videoUrl}
+                className="base-video"
+                playsInline
+                onEnded={() => setIsPlaying(false)}
+                onTimeUpdate={(e) => {
+                  if (!isPlaying) {
+                    const t = e.currentTarget.currentTime;
+                    currentTimeRef.current = t;
+                    setCurrentTime(t);
+                    stageRef.current?.renderTimeExact(t, true);
+                  }
+                }}
+              />
+            )}
+
+            {videoUrl && pipEnabled ? (
+              <div
+                className="pip-anchor"
+                style={{ right: `${pipOffset.x}px`, bottom: `${pipOffset.y}px` }}
+              >
+                <div
+                  className="pip-drag-handle"
+                  onPointerDown={handlePipPointerDown}
+                  onPointerMove={handlePipPointerMove}
+                  onPointerUp={handlePipPointerUp}
+                  title="Drag to reposition caption box"
+                >
+                  <GripHorizontal size={14} />
+                  <span>PiP Overlay · {boxSize}</span>
+                </div>
+                <CaptionBoxStage
+                  ref={stageRef}
+                  plan={plan}
+                  currentTimeRef={currentTimeRef}
+                  isPlaying={isPlaying}
+                  playbackRate={playbackRate}
+                  videoElement={videoEl}
+                  vrmFile={vrmFile}
+                  exportMode={false}
+                  boxSize={boxSize}
+                  showGloss={showGloss}
+                  showNmm={showNmm}
+                  showMotionTrails={showMotionTrails}
+                  handClarityMode={handClarityMode}
+                  defaultAvatarUrl={DEFAULT_AVATAR_URL}
+                  onTimeUpdate={setCurrentTime}
+                  onEnded={() => setIsPlaying(false)}
+                  onAvatarInfoChange={setAvatarStatus}
+                  onReadyChange={setIsRigReady}
+                />
+              </div>
+            ) : (
+              <div className="stage-centered">
+                <div className="stage-checkerboard" aria-hidden="true" />
+                <CaptionBoxStage
+                  ref={stageRef}
+                  plan={plan}
+                  currentTimeRef={currentTimeRef}
+                  isPlaying={isPlaying}
+                  playbackRate={playbackRate}
+                  videoElement={null}
+                  vrmFile={vrmFile}
+                  exportMode={false}
+                  boxSize={boxSize}
+                  showGloss={showGloss}
+                  showNmm={showNmm}
+                  showMotionTrails={showMotionTrails}
+                  handClarityMode={handClarityMode}
+                  defaultAvatarUrl={DEFAULT_AVATAR_URL}
+                  onTimeUpdate={setCurrentTime}
+                  onEnded={() => setIsPlaying(false)}
+                  onAvatarInfoChange={setAvatarStatus}
+                  onReadyChange={setIsRigReady}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Transport Bar */}
+          <div className="transport-bar">
+            <div className="transport-buttons">
+              <button
+                type="button"
+                className="btn btn--primary btn--icon"
+                onClick={handlePlayPause}
+                aria-label={isPlaying ? 'Pause playback' : 'Play caption box'}
+              >
+                {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                onClick={handleReset}
+                aria-label="Reset to start"
+              >
+                <RotateCcw size={15} />
+              </button>
+            </div>
+
+            <div className="scrubber-wrap">
+              <span className="mono-time">{formatClock(currentTime)}</span>
+              <input
+                type="range"
+                min={0}
+                max={plan.duration_sec}
+                step={0.01}
+                value={Math.min(currentTime, plan.duration_sec)}
+                onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
+                className="scrubber"
+                aria-label="Seek timeline"
+              />
+              <span className="mono-time mono-time--dim">{formatClock(plan.duration_sec)}</span>
+            </div>
+
+            <div className="transport-options">
+              <label className="sr-only" htmlFor="speed-select">Playback speed</label>
+              <select
+                id="speed-select"
+                className="compact-select"
+                value={playbackRate}
+                onChange={(e) => handleSpeedChange(Number.parseFloat(e.target.value))}
+                aria-label="Playback speed"
+              >
+                {SPEEDS.map((sp) => (
+                  <option key={sp} value={sp}>{sp}x</option>
+                ))}
+              </select>
+
+              <div className="segmented" role="group" aria-label="Caption box size">
+                {BOX_SIZES.map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    className={`seg-btn ${boxSize === sz ? 'is-active' : ''}`}
+                    onClick={() => setBoxSize(sz)}
+                  >
+                    {sz}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="toggle-strip">
+            <label className="toggle-chip">
+              <input type="checkbox" checked={showGloss} onChange={(e) => setShowGloss(e.target.checked)} />
+              <span>ISL Gloss</span>
+            </label>
+            <label className="toggle-chip">
+              <input type="checkbox" checked={showNmm} onChange={(e) => setShowNmm(e.target.checked)} />
+              <span>NMM Badges</span>
+            </label>
+            <label className="toggle-chip">
+              <input
+                type="checkbox"
+                checked={showMotionTrails}
+                onChange={(e) => setShowMotionTrails(e.target.checked)}
+              />
+              <span>Motion Trails</span>
+            </label>
+            <label className="toggle-chip">
+              <input
+                type="checkbox"
+                checked={handClarityMode}
+                onChange={(e) => setHandClarityMode(e.target.checked)}
+              />
+              <span>Hand Clarity</span>
+            </label>
+            {videoUrl && (
+              <label className="toggle-chip">
+                <input type="checkbox" checked={pipEnabled} onChange={(e) => setPipEnabled(e.target.checked)} />
+                <span>Corner PiP Overlay</span>
+              </label>
+            )}
+            <span className="avatar-chip" title={avatarTooltip}>
+              <UserRound size={13} />
+              <span className="avatar-chip-name">
+                {avatarStatus.mode === 'vrm'
+                  ? `${avatarStatus.name} · VRM ${avatarVersionLabel}`
+                  : 'Built-in Fallback Signer'}
+              </span>
+              {avatarStatus.mode === 'vrm' && (
+                <span className="avatar-chip-license">
+                  {isBundledDefaultAvatar ? 'Verify license' : 'Local VRM'}
+                </span>
+              )}
+            </span>
+          </div>
+
+          {/* Interactive Gloss & NMM Timeline Inspector */}
+          <div className="panel inspector-panel">
+            <div className="panel-head">
+              <h2>Gloss &amp; NMM Timeline Inspector</h2>
+              <span className="panel-meta">{plan.cues.length} cues · {plan.fps} fps</span>
+            </div>
+            <div className="cue-list">
+              {plan.cues.map((cue) => {
+                const isCueActive = cue.id === activeCueId;
+                return (
+                  <div
+                    key={cue.id}
+                    className={`cue-card ${isCueActive ? 'is-active' : ''}`}
+                  >
+                    <div className="cue-card-top">
+                      <button
+                        type="button"
+                        className="cue-jump-btn"
+                        onClick={() => seekTo(cue.start_sec)}
+                      >
+                        <span className="cue-index">#{cue.index}</span>
+                        <span className="mono-time mono-time--dim">
+                          {formatClock(cue.start_sec)} – {formatClock(cue.end_sec)}
+                        </span>
+                      </button>
+                      <div className="cue-nmm-list">
+                        {cue.nmm_markers.map((m) => (
+                          <span key={m} className={`mini-nmm mini-nmm--${NMM_LABELS[m].tone}`}>
+                            {NMM_LABELS[m].badge}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="cue-source">{cue.source_text}</p>
+                    <div className="cue-tokens">
+                      {cue.gloss_tokens.map((tok, ti) => {
+                        const tokActive =
+                          currentTime >= tok.start_sec && currentTime <= tok.end_sec;
+                        return (
+                          <button
+                            key={`${cue.id}-${ti}-${tok.gloss}`}
+                            type="button"
+                            className={`gloss-token-btn gloss-token-btn--${tok.token_type} ${tokActive ? 'is-active' : ''}`}
+                            onClick={() => seekTo(tok.start_sec + 0.02)}
+                            title={`${tok.source_word} (${tok.token_type}, ${tok.pose_source})`}
+                          >
+                            {tok.gloss}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* RIGHT COLUMN: Script/Subtitle Input, Media/Avatar, Export */}
+        <aside className="controls-column" aria-label="Studio controls">
+          {/* Language Presets */}
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Demo Languages</h2>
+              <span className="panel-meta">22 Indic via API</span>
+            </div>
+            <div className="preset-grid">
+              {SAMPLE_PLANS.map((sample) => (
+                <button
+                  key={sample.id}
+                  type="button"
+                  className={`preset-chip ${selectedPreset === sample.id ? 'is-active' : ''}`}
+                  onClick={() => handleSelectPreset(sample.id)}
+                >
+                  <span className="preset-native">{sample.nativeName}</span>
+                  <span className="preset-label">{sample.chipLabel}</span>
+                </button>
+              ))}
+            </div>
+            <p className="helper-note">
+              All 22 scheduled Indian languages are supported via <code>packages/pipeline</code>{' '}
+              (IndicLID + IndicTrans2 pivot MT).
+            </p>
+          </div>
+
+          {/* Script / SRT / VTT Planner */}
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Script / Subtitle Input</h2>
+              <label
+                className="api-toggle"
+                title={
+                  apiState === 'online'
+                    ? 'Pipeline API online at http://127.0.0.1:8000'
+                    : apiState === 'checking'
+                      ? 'Checking Pipeline API health...'
+                      : apiState === 'offline'
+                        ? 'Pipeline API offline — using local planner fallback'
+                        : 'Optional FastAPI backend (http://127.0.0.1:8000)'
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={usePipelineApi}
+                  onChange={(e) => handleToggleApi(e.target.checked)}
+                />
+                <Radio size={12} className={apiState === 'online' ? 'icon-online' : ''} />
+                <span>Use Pipeline API</span>
+              </label>
+            </div>
+
+            <textarea
+              className="script-textarea"
+              rows={5}
+              value={scriptInput}
+              onChange={(e) => setScriptInput(e.target.value)}
+              placeholder="Paste English/Indic script, or SRT/VTT subtitle content..."
+              aria-label="Script or subtitle text"
+            />
+
+            <div className="action-row">
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={handleGeneratePlan}
+                disabled={isGenerating}
+              >
+                <Sparkles size={15} />
+                <span>{isGenerating ? 'Planning...' : 'Generate Plan'}</span>
+              </button>
+
+              <label className="btn btn--secondary file-btn">
+                <Upload size={14} />
+                <span>Upload .srt / .vtt</span>
+                <input
+                  type="file"
+                  accept=".srt,.vtt,.txt"
+                  onChange={handleSubtitleUpload}
+                  hidden
+                />
+              </label>
+            </div>
+
+            {plannerNotice && (
+              <div className="notice-banner notice-banner--amber" role="status">
+                {plannerNotice}
+              </div>
+            )}
+
+            {plan.warnings.length > 0 && (
+              <div className="warning-list">
+                {plan.warnings.map((w, idx) => (
+                  <p key={idx} className="warning-item">
+                    <AlertTriangle size={12} />
+                    <span>{w}</span>
+                  </p>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Base Video & Custom VRM Avatar */}
+          <div
+            className={`panel ${isDraggingVrm ? 'panel--drop-active' : ''}`}
+            onDragOver={handleVrmDragOver}
+            onDragLeave={handleVrmDragLeave}
+            onDrop={handleVrmDrop}
+          >
+            <div className="panel-head">
+              <h2>Video &amp; VRM Avatar</h2>
+              <span className="panel-meta">100% local</span>
+            </div>
+
+            <div className="upload-stack">
+              <div className="upload-row">
+                <label className="btn btn--secondary file-btn flex-1">
+                  <Film size={14} />
+                  <span>{videoName ? `Video: ${videoName}` : 'Upload Base Video'}</span>
+                  <input type="file" accept="video/*" onChange={handleVideoUpload} hidden />
+                </label>
+                {videoUrl && (
+                  <button type="button" className="btn btn--ghost" onClick={handleClearVideo}>
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <div className="upload-row">
+                <label className="btn btn--secondary file-btn flex-1">
+                  <UserRound size={14} />
+                  <span>{vrmFile ? `VRM: ${vrmFile.name}` : 'Drop / Upload .vrm Avatar'}</span>
+                  <input type="file" accept=".vrm" onChange={handleVrmUpload} hidden />
+                </label>
+                {vrmFile && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost"
+                    onClick={() => setVrmFile(null)}
+                  >
+                    Built-in
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {avatarStatus.error && (
+              <div className="notice-banner notice-banner--amber" role="alert">
+                {avatarStatus.error} — reverted to built-in signer.
+              </div>
+            )}
+
+            <p className="helper-note">
+              Loads <code>/avatars/default.vrm</code> by default when bundled (falls back cleanly to Built-in Fallback Signer when offline). Supports VRM 0.x (auto-rotated via <code>rotateVRM0</code>) and VRM 1.0 + ARKit 52 blendshapes; verify avatar license before redistribution. Source CC0 avatars at{' '}
+              <a
+                href="https://opensourceavatars.com"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-link"
+              >
+                opensourceavatars.com <ExternalLink size={11} />
+              </a>
+              .
+            </p>
+          </div>
+
+          {/* Export Panel */}
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Export &amp; Alpha Overlay</h2>
+              <span className="panel-meta">VP9-alpha / HEVC-alpha</span>
+            </div>
+
+            <div className="action-row">
+              <button
+                type="button"
+                className="btn btn--secondary flex-1"
+                onClick={() =>
+                  downloadBlob(
+                    JSON.stringify(plan, null, 2),
+                    `caption-plan-${plan.source_language}.json`,
+                    'application/json',
+                  )
+                }
+              >
+                <FileJson size={14} />
+                <span>Download .json</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn btn--secondary flex-1"
+                onClick={() =>
+                  downloadBlob(
+                    captionPlanToSrt(plan),
+                    `isl-captions-${plan.source_language}.srt`,
+                    'text/plain;charset=utf-8',
+                  )
+                }
+              >
+                <FileText size={14} />
+                <span>Download .srt</span>
+              </button>
+            </div>
+
+            <div className="code-export-box">
+              <code className="code-export-text">{exportCommand}</code>
+              <button
+                type="button"
+                className="copy-btn"
+                onClick={handleCopyCommand}
+                aria-label="Copy export_overlay command"
+              >
+                {copiedCmd ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+            </div>
+
+            <p className="helper-note">
+              <Download size={11} className="inline-icon" /> Transparent video export uses Playwright{' '}
+              <code>?export=1</code> (<code>omitBackground: true</code>) + FFmpeg{' '}
+              <code>yuva420p</code> to preserve crisp alpha (in-browser MediaRecorder drops VP9 alpha).
+            </p>
+            <p className="helper-note mono-dim">
+              Example SRT cue timestamp: {formatSrtTime(plan.cues[0]?.start_sec ?? 0)}
+            </p>
+          </div>
+        </aside>
+      </main>
+    </div>
+  );
+}
+
+export default App;

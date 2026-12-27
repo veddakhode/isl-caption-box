@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ISL Caption Box</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <span class="logo" aria-hidden="true">ISL</span>
+          <div>
+            <h1>ISL Caption Box</h1>
+            <p class="subtitle">MV3 Overlay &middot; MIT</p>
+          </div>
+        </div>
+        <label class="switch" title="Show or hide the floating caption overlay">
+          <input id="toggleEnabled" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <section class="card" aria-label="Display settings">
+        <div class="row">
+          <span class="label">Box Size</span>
+          <div class="segmented" role="group" aria-label="Caption box size">
+            <button type="button" class="seg-btn" data-size="S">S</button>
+            <button type="button" class="seg-btn" data-size="M">M</button>
+            <button type="button" class="seg-btn" data-size="L">L</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <span class="label">NMM Badges</span>
+          <label class="switch switch-sm">
+            <input id="toggleNmm" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="row">
+          <span class="label">3D Avatar Drawer</span>
+          <label class="switch switch-sm">
+            <input id="toggleAvatar" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="studioUrl">Local 3D Studio URL</label>
+          <input
+            id="studioUrl"
+            class="input"
+            type="url"
+            spellcheck="false"
+            placeholder="http://127.0.0.1:5173/?export=1"
+          />
+        </div>
+      </section>
+
+      <section class="card" aria-label="Pipeline API">
+        <div class="row">
+          <div>
+            <span class="label">Live Pipeline API</span>
+            <p class="hint">22 Indic languages &middot; 2s timeout fallback</p>
+          </div>
+          <label class="switch switch-sm">
+            <input id="toggleApi" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="apiBase">API Base URL</label>
+          <input
+            id="apiBase"
+            class="input"
+            type="url"
+            spellcheck="false"
+            placeholder="http://127.0.0.1:8000"
+          />
+        </div>
+
+        <div class="health-bar" role="status" aria-live="polite">
+          <span id="healthDot" class="dot" data-state="checking"></span>
+          <span id="healthText" class="health-text">Checking API health&hellip;</span>
+          <button id="btnCheckHealth" type="button" class="btn-ghost" title="Re-check GET /api/health">
+            Check
+          </button>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <button id="btnResetPos" type="button" class="btn-secondary">Reset Position</button>
+        <button id="btnDocsToggle" type="button" class="btn-secondary">Load Unpacked Help</button>
+      </footer>
+
+      <section id="docsPanel" class="docs-panel" hidden>
+        <p class="docs-title">Quick Setup (Developer Mode)</p>
+        <ol class="docs-list">
+          <li>Open <code>chrome://extensions</code> in Chromium / Chrome.</li>
+          <li>Enable <strong>Developer mode</strong> (top right).</li>
+          <li>Click <strong>Load unpacked</strong> and select <code>extensions/chrome</code>.</li>
+          <li>Optional full API: run <code>isl-caption serve --port 8000</code>.</li>
+          <li>Optional 3D drawer: run <code>npm run dev</code> in <code>apps/web</code>.</li>
+        </ol>
+        <p class="docs-note">
+          Offline mode runs locally on YouTube &amp; HTML5 captions with English ISL reordering and
+          11-script Indic detection.
+        </p>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

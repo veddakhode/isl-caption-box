@@ -1,0 +1,255 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-tests:
+    name: Pipeline tests (Python 3.12)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/pipeline
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: packages/pipeline/pyproject.toml
+
+      - name: Install pipeline package with API and dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[api,dev]"
+
+      - name: Run pytest
+        run: pytest -v
+
+  web-build:
+    name: Web build (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22", "24"]
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          # Uses `npm ci` when package-lock.json is committed; falls back to `npm install` otherwise.
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Type-check and build web studio
+        run: npm run build
+
+  scripts-and-extension:
+    name: Scripts, JSON, and optional modules
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+
+      - name: Check JS/MJS scripts and Chrome extension
+        run: |
+          set -euo pipefail
+          if [ -f scripts/export_overlay.mjs ]; then
+            node --check scripts/export_overlay.mjs
+          else
+            echo "SKIP: scripts/export_overlay.mjs not present"
+          fi
+
+          node --check tests/verify_repo.mjs
+
+          if [ -d extensions/chrome ]; then
+            if [ -f extensions/chrome/manifest.json ]; then
+              node -e "JSON.parse(require('node:fs').readFileSync('extensions/chrome/manifest.json','utf8'))"
+            fi
+            shopt -s nullglob
+            ext_files=(extensions/chrome/*.js extensions/chrome/*.mjs)
+            for f in "${ext_files[@]}"; do
+              node --check "$f"
+            done
+          else
+            echo "SKIP: extensions/chrome/ not present"
+          fi
+
+      - name: Validate data/lexicon JSON files
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          lex_dir = Path("data/lexicon")
+          if not lex_dir.is_dir():
+              print("SKIP: data/lexicon/ not present")
+              sys.exit(0)
+          json_files = sorted(lex_dir.glob("*.json"))
+          if not json_files:
+              print("FAIL: no *.json files found in data/lexicon/")
+              sys.exit(1)
+          for path in json_files:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  print(f"FAIL: {path} root must be a JSON object")
+                  sys.exit(1)
+              print(f"OK: {path}")
+          PY
+
+      - name: Byte-compile Python scripts and optional ml/tools modules
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import py_compile
+
+          targets: list[Path] = []
+          importer = Path("scripts/import_include_poses.py")
+          if importer.is_file():
+              targets.append(importer)
+          else:
+              print("SKIP: scripts/import_include_poses.py not present")
+
+          for optional_dir in (Path("ml"), Path("tools")):
+              if optional_dir.is_dir():
+                  found = sorted(optional_dir.rglob("*.py"))
+                  targets.extend(found)
+                  if not found:
+                      print(f"SKIP: no *.py files found under {optional_dir}/")
+              else:
+                  print(f"SKIP: {optional_dir}/ not present")
+
+          for py_file in targets:
+              py_compile.compile(str(py_file), doraise=True)
+              print(f"OK: py_compile {py_file}")
+          PY
+
+      - name: Run unified repository verifier
+        run: node tests/verify_repo.mjs
+
+  license-audit:
+    name: License and commercial-safety audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+
+      - name: Audit LICENSE and data/lexicon/*.json
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          errors: list[str] = []
+
+          license_path = Path("LICENSE")
+          if not license_path.is_file():
+              errors.append("Missing root LICENSE file")
+          else:
+              lic_text = license_path.read_text(encoding="utf-8")
+              if "MIT License" not in lic_text or "Permission is hereby granted, free of charge" not in lic_text:
+                  errors.append("Root LICENSE does not appear to be the standard MIT License")
+              else:
+                  print("OK: root LICENSE verified as MIT")
+
+          forbidden_re = re.compile(
+              r"(?:non[\s_-]*commercial|cc[\s_-]*by[\s_-]*nc|\bby[\s_-]*nc\b|\bnc[\s_-]*(?:nd|sa)\b|\bgpl(?:[\s_-]*v?[0-9.]*)?\b|\bagpl\b|\blgpl\b|research[\s_-]*only|academic[\s_-]*only)",
+              re.IGNORECASE,
+          )
+
+          def check_item(source: str, label: str, item: dict, fallback_license: str = "") -> None:
+              lic = str(item.get("license") or fallback_license or "").strip()
+              commercial_flag = (
+                  item.get("commercial_safe")
+                  if "commercial_safe" in item
+                  else item.get("commercial_ok")
+              )
+              if commercial_flag is True and forbidden_re.search(lic):
+                  errors.append(
+                      f"{source} [{label}]: restricted license '{lic}' cannot be marked commercial_safe: true"
+                  )
+
+          lex_dir = Path("data/lexicon")
+          if lex_dir.is_dir():
+              for path in sorted(lex_dir.glob("*.json")):
+                  data = json.loads(path.read_text(encoding="utf-8"))
+                  if not isinstance(data, dict):
+                      errors.append(f"{path}: expected JSON object")
+                      continue
+                  top_license = str(data.get("license") or "")
+                  check_item(str(path), "top-level", data, "")
+
+                  datasets = data.get("datasets")
+                  if isinstance(datasets, dict):
+                      for name, ds in datasets.items():
+                          if isinstance(ds, dict):
+                              check_item(str(path), f"datasets.{name}", ds, top_license)
+
+                  entries = data.get("entries")
+                  if isinstance(entries, list):
+                      for idx, entry in enumerate(entries):
+                          if isinstance(entry, dict):
+                              check_item(
+                                  str(path),
+                                  f"entries[{idx}]:{entry.get('gloss', '')}",
+                                  entry,
+                                  top_license,
+                              )
+                  elif isinstance(entries, dict):
+                      for gloss, entry in entries.items():
+                          if isinstance(entry, dict):
+                              check_item(str(path), f"entries.{gloss}", entry, top_license)
+
+                  print(f"OK: audited {path}")
+          else:
+              print("SKIP: data/lexicon/ not present")
+
+          if errors:
+              for err in errors:
+                  print(f"FAIL: {err}", file=sys.stderr)
+              sys.exit(1)
+          print("OK: license audit passed")
+          PY

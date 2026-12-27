@@ -1,0 +1,457 @@
+{
+  "generated_at": "2026-12-27T18:12:05.391949+00:00",
+  "mode": "offline_heuristic",
+  "prefer_neural": false,
+  "lexicon_entries_loaded": 13,
+  "baseline_entries_available": 79,
+  "summary": {
+    "total_languages": 23,
+    "lid_correct": 23,
+    "lid_accuracy_pct": 100.0,
+    "total_tokens": 92,
+    "total_lexicon_hits": 0,
+    "total_baseline_hits": 3,
+    "total_fingerspell_hits": 89,
+    "overall_lexicon_hit_pct": 0.0
+  },
+  "note": "This benchmark runs strictly offline (prefer_neural=False) using Unicode script heuristics for LID and the built-in heuristic_fallback phrase table. Full-sentence translation accuracy requires IndicTrans2 neural MT + native Deaf-signer evaluation.",
+  "results": [
+    {
+      "expected_lang": "eng_Latn",
+      "label": "English",
+      "phrase": "Hello, how are you?",
+      "detected_lang": "eng_Latn",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "identity_en",
+      "translated_text": "Hello, how are you?",
+      "token_count": 3,
+      "lexicon_hits": 0,
+      "baseline_hits": 3,
+      "fingerspell_hits": 0,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "wh_question"
+      ],
+      "latency_ms": 1.073
+    },
+    {
+      "expected_lang": "hin_Deva",
+      "label": "Hindi",
+      "phrase": "नमस्ते, आप कैसे हैं?",
+      "detected_lang": "hin_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमस्ते, आप कैसे हैं?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 2.128
+    },
+    {
+      "expected_lang": "ben_Beng",
+      "label": "Bengali",
+      "phrase": "নমস্কার, আপনি কেমন আছেন?",
+      "detected_lang": "ben_Beng",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "নমস্কার, আপনি কেমন আছেন?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.621
+    },
+    {
+      "expected_lang": "tam_Taml",
+      "label": "Tamil",
+      "phrase": "வணக்கம், நீங்கள் எப்படி இருக்கிறீர்கள்?",
+      "detected_lang": "tam_Taml",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "வணக்கம், நீங்கள் எப்படி இருக்கிறீர்கள்?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.587
+    },
+    {
+      "expected_lang": "tel_Telu",
+      "label": "Telugu",
+      "phrase": "నమస్కారం, మీరు ఎలా ఉన్నారు?",
+      "detected_lang": "tel_Telu",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "నమస్కారం, మీరు ఎలా ఉన్నారు?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.507
+    },
+    {
+      "expected_lang": "mar_Deva",
+      "label": "Marathi",
+      "phrase": "नमस्कार, तुम्ही कसे आहात?",
+      "detected_lang": "mar_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमस्कार, तुम्ही कसे आहात?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.612
+    },
+    {
+      "expected_lang": "guj_Gujr",
+      "label": "Gujarati",
+      "phrase": "નમસ્તે, તમે કેમ છો?",
+      "detected_lang": "guj_Gujr",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "નમસ્તે, તમે કેમ છો?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.405
+    },
+    {
+      "expected_lang": "kan_Knda",
+      "label": "Kannada",
+      "phrase": "ನಮಸ್ಕಾರ, ನೀವು ಹೇಗಿದ್ದೀರಿ?",
+      "detected_lang": "kan_Knda",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "ನಮಸ್ಕಾರ, ನೀವು ಹೇಗಿದ್ದೀರಿ?",
+      "token_count": 3,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 3,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.384
+    },
+    {
+      "expected_lang": "mal_Mlym",
+      "label": "Malayalam",
+      "phrase": "നമസ്കാരം, സുഖമാണോ?",
+      "detected_lang": "mal_Mlym",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "നമസ്കാരം, സുഖമാണോ?",
+      "token_count": 2,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 2,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.298
+    },
+    {
+      "expected_lang": "pan_Guru",
+      "label": "Punjabi",
+      "phrase": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ?",
+      "detected_lang": "pan_Guru",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਤੁਸੀਂ ਕਿਵੇਂ ਹੋ?",
+      "token_count": 6,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 6,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.461
+    },
+    {
+      "expected_lang": "ory_Orya",
+      "label": "Odia",
+      "phrase": "ନମସ୍କାର, ଆପଣ କେମିତି ଅଛନ୍ତି?",
+      "detected_lang": "ory_Orya",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "ନମସ୍କାର, ଆପଣ କେମିତି ଅଛନ୍ତି?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.402
+    },
+    {
+      "expected_lang": "asm_Beng",
+      "label": "Assamese",
+      "phrase": "নমস্কাৰ, আপুনি কেনেকুৱা আছে?",
+      "detected_lang": "asm_Beng",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "নমস্কাৰ, আপুনি কেনেকুৱা আছে?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.424
+    },
+    {
+      "expected_lang": "urd_Arab",
+      "label": "Urdu",
+      "phrase": "السلام علیکم، آپ کیسے ہیں؟",
+      "detected_lang": "urd_Arab",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "السلام علیکم، آپ کیسے ہیں؟",
+      "token_count": 5,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 5,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.46
+    },
+    {
+      "expected_lang": "san_Deva",
+      "label": "Sanskrit",
+      "phrase": "नमः, भवान् कथम् अस्ति?",
+      "detected_lang": "san_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमः, भवान् कथम् अस्ति?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.412
+    },
+    {
+      "expected_lang": "mai_Deva",
+      "label": "Maithili",
+      "phrase": "प्रणाम, अहाँ केना छी?",
+      "detected_lang": "mai_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "प्रणाम, अहाँ केना छी?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.408
+    },
+    {
+      "expected_lang": "gom_Deva",
+      "label": "Konkani",
+      "phrase": "नमस्कार, तूं कसो आसा?",
+      "detected_lang": "gom_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमस्कार, तूं कसो आसा?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.432
+    },
+    {
+      "expected_lang": "doi_Deva",
+      "label": "Dogri",
+      "phrase": "नमस्ते, तुस केह् हाल है?",
+      "detected_lang": "doi_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमस्ते, तुस केह् हाल है?",
+      "token_count": 5,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 5,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.772
+    },
+    {
+      "expected_lang": "brx_Deva",
+      "label": "Bodo",
+      "phrase": "खुलुमबाय, नों माबोरै दं?",
+      "detected_lang": "brx_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "खुलुमबाय, नों माबोरै दं?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.967
+    },
+    {
+      "expected_lang": "npi_Deva",
+      "label": "Nepali",
+      "phrase": "नमस्ते, तपाईं कस्तो हुनुहुन्छ?",
+      "detected_lang": "npi_Deva",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "नमस्ते, तपाईं कस्तो हुनुहुन्छ?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.628
+    },
+    {
+      "expected_lang": "kas_Arab",
+      "label": "Kashmiri (Perso-Arabic)",
+      "phrase": "آداب، تُہؠ کِتھ کَن چھُ؟",
+      "detected_lang": "kas_Arab",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "آداب، تُہؠ کِتھ کَن چھُ؟",
+      "token_count": 5,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 5,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.647
+    },
+    {
+      "expected_lang": "mni_Mtei",
+      "label": "Manipuri (Meitei Mayek)",
+      "phrase": "ꯈꯨꯔꯨꯝꯖꯔꯤ, ꯅꯍꯥꯛ ꯀꯝꯗꯧꯔꯤ?",
+      "detected_lang": "mni_Mtei",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "ꯈꯨꯔꯨꯝꯖꯔꯤ, ꯅꯍꯥꯛ ꯀꯝꯗꯧꯔꯤ?",
+      "token_count": 3,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 3,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 3.397
+    },
+    {
+      "expected_lang": "sat_Olck",
+      "label": "Santali",
+      "phrase": "ᱡᱚᱦᱟᱨ, ᱪᱮᱫ ᱞᱮᱠᱟ ᱢᱮᱱᱟᱢᱟ?",
+      "detected_lang": "sat_Olck",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "ᱡᱚᱦᱟᱨ, ᱪᱮᱫ ᱞᱮᱠᱟ ᱢᱮᱱᱟᱢᱟ?",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.574
+    },
+    {
+      "expected_lang": "snd_Arab",
+      "label": "Sindhi (Perso-Arabic)",
+      "phrase": "سلام، توهان ڪيئن آهيو؟",
+      "detected_lang": "snd_Arab",
+      "lid_match": true,
+      "detector_backend": "unicode_heuristic",
+      "translation_backend": "heuristic_fallback",
+      "translated_text": "سلام، توهان ڪيئن آهيو؟",
+      "token_count": 4,
+      "lexicon_hits": 0,
+      "baseline_hits": 0,
+      "fingerspell_hits": 4,
+      "lexicon_hit_pct": 0.0,
+      "nmm_markers": [
+        "yn_question"
+      ],
+      "latency_ms": 0.539
+    }
+  ]
+}

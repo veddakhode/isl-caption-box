@@ -1,0 +1,152 @@
+# `isl-ml` — Level-3 Neural Training Scaffold (MIT)
+
+> **Honest Status Notice:** This directory ships the **MIT-licensed training scaffold** only (license-provenance wall, dataset loaders, Disentangled Part-Aware VQ-VAE, Gloss/NMM-Conditioned Autoregressive Transformer, and `CaptionPlan` v1.0.0 exporter). **No pretrained neural weights and no non-commercial datasets are bundled or fabricated.**
+
+## Architecture Overview
+
+```text
+Stage 1: DisentangledPoseVQVAE (isl_ml/vqvae.py)
+  543-pt MediaPipe Holistic (T, 1629)  [body 99 | left_hand 63 | right_hand 63 | face 1404]
+    -> 4 independent temporal 1D-Conv encoders / codebooks (K=512 each) / decoders
+    -> Discrete aligned latent token streams (T / 4)
+
+Stage 2: GlossToPoseTransformer (isl_ml/gloss_to_pose.py)
+  [ISL gloss tokens + NMM tags]
+    -> Transformer Encoder + learned duration head
+    -> Causal Transformer Decoder (4 aligned codebook heads)
+    -> Decoded via Stage-1 VQ-VAE -> (T, 1629) Holistic sequence
+
+Stage 3: CaptionPlan Export (isl_ml/export_to_plan.py)
+  (T, 1629) Holistic sequence
+    -> CaptionPlan v1.0.0 JSON (upper_body Euler XYZ + 21x3 hand landmarks + NMM face channels)
+    -> Ready for apps/web/ (Three.js + @pixiv/three-vrm) & scripts/export_overlay.mjs
+```
+
+Canonical packed `(T, 1629)` layout (`PART_ORDER = ("body", "left_hand", "right_hand", "face")`):
+- `body`: 33 × 3 = 99 (`[0:99]`)
+- `left_hand`: 21 × 3 = 63 (`[99:162]`)
+- `right_hand`: 21 × 3 = 63 (`[162:225]`)
+- `face`: 468 × 3 = 1404 (`[225:1629]`)
+
+Binary `.pose` files store `POSE_LANDMARKS`, `FACE_LANDMARKS`, `LEFT_HAND_LANDMARKS`, and `RIGHT_HAND_LANDMARKS` in header-defined order; `isl_ml/dataset.py` resolves offsets dynamically from `pose.header.components` and re-packs into canonical order.
+
+## Strict Track Separation (`commercial` vs `research_nc`)
+
+Per [docs/LICENSES_AND_DATA.md](../docs/LICENSES_AND_DATA.md), `isl_ml/provenance.py` enforces a hard wall **before** any dataset is opened or checkpoint metadata is stamped:
+
+| Track | Allowed Sources | Checkpoint `commercial_safe` |
+| :--- | :--- | :--- |
+| `--track commercial` | `MIT`, `Apache-2.0`, `CC0 1.0`, `CC BY 4.0`, `BSD-2/3-Clause`, `Consented-Commercial` (e.g., `AI4Bharat/INCLUDE`, `ISL-CSLTR`, consented studio captures) | `true` (verified) |
+| `--track research_nc` | Adds non-commercial research corpora such as `pedroodb/glosl-isl` (`CC BY-NC 4.0`), `iSign`, `ISLTranslate` | **Always `false`** |
+
+Every saved checkpoint writes a `<checkpoint>.meta.json` sidecar containing:
+- `training_track`
+- `datasets`
+- `licenses`
+- `commercial_safe`
+- `dataset_records` & `warnings`
+
+When `--track commercial` is active, Stage-2 training also verifies the Stage-1 VQ-VAE `.meta.json` sidecar so non-commercial tokenizers can never bleed into a commercial build.
+
+## Installation
+
+Core provenance/config tooling has **zero** required dependencies (Python 3.11+):
+
+```bash
+pip install -e ml
+```
+
+Install optional GPU / dataset packages when ready to train:
+
+```bash
+pip install -e "ml[train,pose,data,dev]"
+```
+
+## Google Colab GPU Notebook (T4 / L4 / A10G)
+
+For turnkey cloud GPU runs, open [notebooks/train_isl_l3_colab.ipynb](notebooks/train_isl_l3_colab.ipynb) (`ml/notebooks/train_isl_l3_colab.ipynb`):
+
+1. Select a **T4 / L4 / A10G** GPU runtime and explicitly set `TRACK = "commercial"` (default) or `TRACK = "research_nc"`.
+2. Install `packages/pipeline[pose]` + `ml[train,pose,data]`, run the provenance wall & dry-run checks before any download/training, and optionally pull a starter CC BY 4.0 `AI4Bharat/INCLUDE` zip.
+3. **Secrets reminder:** Store any gated Hugging Face token in **Colab Secrets** under the key `HF_TOKEN` (the notebook reads it via `google.colab.userdata.get("HF_TOKEN")` without printing it) — never paste tokens directly into notebook cells or commit them.
+
+## Compute & VRAM Planning Estimates
+
+These are planning heuristics (not measured benchmarks):
+
+| Stage | Approximate Scale | Precision | Batch Size / Seq | Recommended Single GPU |
+| :--- | :--- | :--- | :--- | :--- |
+| Stage 1 — `DisentangledPoseVQVAE` | ~18–25M params (4 codebooks, K=512) | `bf16` / `fp16` | `B=32`, `T=128` | 1× T4 (16 GB) or L4/A10G/RTX 3090/4090 (24 GB) |
+| Stage 2 — `GlossToPoseTransformer` | ~30–50M params (`d_model=512`, 4E+6D) | `bf16` / `fp16` | `B=16`, `T_latent=64` | 1× A10G / RTX 3090 / RTX 4090 (24 GB); T4 (16 GB) with smaller batch |
+| Full `glosl-isl` pretraining (126k+ clips, `research_nc`) | Same models, longer schedule | `bf16` | `B=32–64`, `T=256` | 1× A100 (40/80 GB) recommended for faster epochs |
+
+## Usage Commands
+
+### 1. Verify license provenance (zero GPU / zero `torch` required)
+
+```bash
+# Commercial check against local CC BY 4.0 lexicon manifest
+python -m isl_ml.provenance --track commercial --manifest data/lexicon/manifest.example.json
+
+# Dry-run Stage-1 VQ-VAE config + exact analytical parameter counts
+python -m isl_ml.vqvae --dry-run
+
+# Dry-run Stage-2 Transformer config + VRAM plan (no weights written)
+python -m isl_ml.gloss_to_pose --track commercial --data data/lexicon/manifest.example.json --out runs/comm_g2p.pt --dry-run
+```
+
+### 2. Commercial track (`AI4Bharat/INCLUDE`, `ISL-CSLTR`, or consented studio captures)
+
+After importing CC BY 4.0 videos via `scripts/import_include_poses.py` into `data/lexicon/manifest.json`:
+
+```bash
+# Stage 1: train your DisentangledPoseVQVAE and write runs/comm_vqvae.pt + runs/comm_vqvae.pt.meta.json
+# Stage 2: train GlossToPoseTransformer against the commercial-safe Stage-1 checkpoint
+python -m isl_ml.gloss_to_pose \
+  --track commercial \
+  --data data/lexicon/manifest.json \
+  --vqvae-checkpoint runs/comm_vqvae.pt \
+  --out runs/comm_g2p.pt \
+  --epochs 60 \
+  --batch-size 16 \
+  --precision bf16
+```
+
+### 3. Research-only track (`pedroodb/glosl-isl`, `CC BY-NC 4.0`)
+
+> **WARNING:** Do **not** deploy, ship, or mix `research_nc` checkpoints into commercial products.
+
+```bash
+# Explicitly verify research_nc dry-run (stamps commercial_safe=false)
+python -m isl_ml.gloss_to_pose \
+  --track research_nc \
+  --data datasets/glosl-isl \
+  --data-source glosl-isl \
+  --out runs/research_glosl_g2p.pt \
+  --dry-run
+
+# Train after downloading shards locally under research_nc via isl_ml.dataset.download_glosl_isl_shards(..., track="research_nc")
+python -m isl_ml.gloss_to_pose \
+  --track research_nc \
+  --data datasets/glosl-isl \
+  --data-source glosl-isl \
+  --vqvae-checkpoint runs/research_glosl_vqvae.pt \
+  --out runs/research_glosl_g2p.pt \
+  --epochs 30 \
+  --batch-size 32 \
+  --precision bf16
+```
+
+### 4. Export decoded `(T, 1629)` sequences to `CaptionPlan` v1.0.0 JSON
+
+```bash
+python -m isl_ml.export_to_plan \
+  --input runs/decoded_seq.npz \
+  --output runs/demo_plan.json \
+  --fps 30 \
+  --gloss HELLO WELCOME \
+  --nmm neutral \
+  --provenance-meta runs/comm_g2p.pt.meta.json
+```
+
+The resulting JSON conforms to `CaptionPlan` v1.0.0 (`apps/web/` and `scripts/export_overlay.mjs`). If `--provenance-meta` points to a `research_nc` (`commercial_safe: false`) checkpoint, an explicit non-commercial warning is injected into `warnings`.
