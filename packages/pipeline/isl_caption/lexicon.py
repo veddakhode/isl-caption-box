@@ -12,6 +12,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -27,6 +28,42 @@ from .schema import (
     clamp,
     resolve_wrist_rotation,
 )
+
+_LOGGER = logging.getLogger(__name__)
+
+# These fixed messages can travel through REST, WS, export and cached previews.
+# Never interpolate filesystem paths, manifest free text or parser exceptions.
+_CAPTURE_WARNINGS = {
+    "manifest_missing": "Lexicon manifest not found; using procedural baseline.",
+    "license_denied": "Refused lexicon entry due to unapproved commercial license.",
+    "consent_denied": "Refused lexicon entry due to runtime consent gate.",
+    "inline_invalid": "Invalid inline pose; capture skipped.",
+    "path_outside": "Refused pose path outside manifest directory.",
+    "extension_unsupported": "Unsupported pose extension; capture skipped.",
+    "file_missing": "Lexicon file missing; capture skipped.",
+    "keyframes_missing": "Lexicon entry had no usable pose keyframes; capture skipped.",
+    "import_unavailable": "Skipping binary .pose; optional pose-format dependency or parser unavailable.",
+    "parse_failed": "Failed to load pose; capture skipped. Check the local asset and parser.",
+    "timestamp_invalid": "Invalid keyframe timestamp; capture skipped.",
+    "pose_invalid": "Invalid pose data; capture skipped.",
+}
+
+# Runtime consent messages come from a fixed policy vocabulary, but map them
+# explicitly so a future exception or third-party field cannot leak here.
+_CONSENT_REASONS = {
+    "missing explicit signer consent identity or version": "missing consent identity/version",
+    "no runtime consent ledger configured": "consent ledger not configured",
+    "runtime consent ledger missing or invalid": "consent ledger missing or invalid",
+    "missing_signer_id": "missing consent identity",
+    "invalid_consent_version": "invalid consent version",
+    "missing_consent": "missing consent",
+    "consent_version_mismatch": "consent version mismatch",
+    "consent_revoked": "consent revoked",
+    "consent_expired": "consent expired",
+    "consent_pending": "consent pending",
+    "commercial_not_permitted": "commercial use not permitted",
+    "entry_marked_non_commercial": "entry marked non-commercial",
+}
 
 _NON_COMMERCIAL_RE = re.compile(
     r"(?:non[\s_-]*commercial|cc[\s_-]*by[\s_-]*nc|\bby[\s_-]*nc\b|\bnc[\s_-]*(?:nd|sa)\b|research[\s_-]*only|academic[\s_-]*only)",
@@ -46,6 +83,7 @@ class LexiconEntry:
     pose_path: str | None = None
     notes: str = ""
     commercial_safe: bool = True
+    capture_id: str | None = None
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -57,6 +95,7 @@ class LexiconEntry:
             "pose_path": self.pose_path,
             "notes": self.notes,
             "commercial_safe": self.commercial_safe,
+            "capture_id": self.capture_id,
         }
 
 
@@ -710,7 +749,25 @@ class Lexicon:
         if target is not None and target.exists():
             self.load_manifest(target, allow_non_commercial=allow_non_commercial)
         elif manifest_path is not None:
-            self.warnings.append(f"Lexicon manifest not found at {manifest_path}; using procedural baseline.")
+            self._warn("manifest_missing")
+
+    def _warn(self, code: str, capture_id: str | None = None, *,
+              exc: Exception | None = None, denial: str | None = None) -> str:
+        # IDs are generated from the manifest's one-based entry ordinal, not
+        # supplied filenames or IDs. They are only stable until manifest reload.
+        ref = capture_id if capture_id and re.fullmatch(r"capture-[0-9]{1,12}", capture_id) else None
+        label = f" {ref}" if ref else ""
+        safe_denial = _CONSENT_REASONS.get(denial, "consent not verified") if denial else None
+        reason = f" ({safe_denial})" if safe_denial else ""
+        warning = f"[{code}{label}] {_CAPTURE_WARNINGS[code]}{reason}"
+        if warning not in self.warnings:
+            self.warnings.append(warning)
+        # Operators can find the manifest entry by ordinal and reproduce the
+        # parser locally; do not put raw exception strings, captions or paths
+        # into logs that may themselves later be shared.
+        _LOGGER.debug("Lexicon diagnostic: code=%s capture_id=%s exception_type=%s",
+                      code, ref, type(exc).__name__ if exc is not None else None)
+        return warning
 
     def load_manifest(self, manifest_path: str | Path, *, allow_non_commercial: bool = False) -> None:
         path = Path(manifest_path)
@@ -737,7 +794,8 @@ class Lexicon:
         self._failed_candidates.clear()
         self._consent_fields.clear()
         self._reported_consent_denials.clear()
-        for item in iterable:
+        for ordinal, item in enumerate(iterable, start=1):
+            capture_id = f"capture-{ordinal:04d}"
             if not isinstance(item, dict):
                 continue
             if item.get("example_only"):
@@ -752,9 +810,9 @@ class Lexicon:
                 else item.get("commercial_ok")
             )
             if not is_approved_commercial_license(license_str, commercial_ok) and not allow_non_commercial:
-                reason = f"Refused lexicon entry '{gloss}' due to unapproved commercial license ({license_str or 'unknown'})."
-                self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason})
-                self.warnings.append(reason)
+                reason = self._warn("license_denied", capture_id)
+                self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason,
+                                             "capture_id": capture_id})
                 continue
 
             dataset = str(item.get("source_dataset") or item.get("dataset") or manifest_dataset or "custom")
@@ -768,10 +826,9 @@ class Lexicon:
                 require_commercial=not allow_non_commercial,
             )
             if denial:
-                reason = f"Refused lexicon entry '{gloss}' due to runtime consent gate: {denial}."
-                self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason})
-                if reason not in self.warnings:
-                    self.warnings.append(reason)
+                reason = self._warn("consent_denied", capture_id, denial=denial)
+                self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason,
+                                             "capture_id": capture_id})
                 continue
             pose_file_rel = item.get("pose_path") or item.get("path")
             kfs: list[tuple[float, PoseState]] = []
@@ -785,7 +842,7 @@ class Lexicon:
                             raise ValueError("invalid keyframe timestamp")
                         kfs.append((t_val, PoseState.from_dict(kf.get("pose", kf))))
                 except (AttributeError, TypeError, ValueError) as exc:
-                    self.warnings.append(f"Invalid inline pose for '{gloss}': {exc}")
+                    self._warn("inline_invalid", capture_id, exc=exc)
                     continue
             elif pose_file_rel:
                 pose_path = Path(str(pose_file_rel))
@@ -795,19 +852,19 @@ class Lexicon:
                 # even via absolute paths or symlinks.
                 pose_path = pose_path.resolve()
                 if not pose_path.is_relative_to(manifest_dir.resolve()):
-                    self.warnings.append(f"Refused pose path outside manifest directory for '{gloss}'.")
+                    self._warn("path_outside", capture_id)
                     continue
                 resolved_pose_path = str(pose_path)
                 if pose_path.is_file():
                     if pose_path.suffix.lower() not in {".json", ".pose"}:
-                        self.warnings.append(f"Unsupported pose extension for '{gloss}': {pose_path}")
+                        self._warn("extension_unsupported", capture_id)
                         continue
                 else:
-                    self.warnings.append(f"Lexicon file missing for '{gloss}': {pose_path}")
+                    self._warn("file_missing", capture_id)
                     continue
 
             if not kfs and not resolved_pose_path:
-                self.warnings.append(f"Lexicon entry '{gloss}' had no usable pose keyframes; skipping.")
+                self._warn("keyframes_missing", capture_id)
                 continue
 
             if kfs:
@@ -821,6 +878,7 @@ class Lexicon:
                 pose_path=resolved_pose_path,
                 notes=str(item.get("notes", "")),
                 commercial_safe=is_approved_commercial_license(license_str, commercial_ok),
+                capture_id=capture_id,
             )
             self._consent_fields[id(candidate)] = consent_fields
             self._local_candidates.setdefault(gloss, []).append(candidate)
@@ -835,7 +893,7 @@ class Lexicon:
             key = (id(entry), denial)
             if key not in self._reported_consent_denials:
                 self._reported_consent_denials.add(key)
-                self.warnings.append(f"Refused previously loaded capture '{entry.gloss}' due to runtime consent gate: {denial}.")
+                self._warn("consent_denied", entry.capture_id, denial=denial)
             return False
         return True
 
@@ -849,29 +907,29 @@ class Lexicon:
             return False
         pose_path = Path(entry.pose_path)
         if not pose_path.exists():
-            self.warnings.append(f"Lexicon file missing for '{entry.gloss}': {pose_path}")
+            self._warn("file_missing", entry.capture_id)
             return False
         try:
             from .pose_io import load_pose_file
 
             kfs = load_pose_file(pose_path)
         except ImportError as exc:
-            self.warnings.append(f"Skipping binary .pose '{entry.gloss}' ({pose_path}): {exc}")
+            self._warn("import_unavailable", entry.capture_id, exc=exc)
             return False
         except Exception as exc:
-            self.warnings.append(f"Failed to load pose for '{entry.gloss}' ({pose_path}): {exc}")
+            self._warn("parse_failed", entry.capture_id, exc=exc)
             return False
         if not kfs:
-            self.warnings.append(f"Lexicon entry '{entry.gloss}' had no usable pose keyframes.")
+            self._warn("keyframes_missing", entry.capture_id)
             return False
         if any(not math.isfinite(t) or not 0.0 <= t <= 1.0 for t, _ in kfs):
-            self.warnings.append(f"Invalid keyframe timestamp in '{entry.gloss}'.")
+            self._warn("timestamp_invalid", entry.capture_id)
             return False
         try:
             for _, pose in kfs:
                 pose.validate()
         except (TypeError, ValueError) as exc:
-            self.warnings.append(f"Invalid pose for '{entry.gloss}': {exc}")
+            self._warn("pose_invalid", entry.capture_id, exc=exc)
             return False
         kfs.sort(key=lambda pair: pair[0])
         entry.keyframes = kfs

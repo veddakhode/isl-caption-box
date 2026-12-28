@@ -5,12 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from functools import lru_cache
 import math
+import logging
 import os
 import re
 import unicodedata
 from typing import Any
 
 from .schema import TranslationBackend
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -673,7 +676,8 @@ def _try_indictrans2(texts: list[str], source_lang: str) -> tuple[list[str] | No
             ]
             return ip.postprocess_batch(decoded, lang=target_lang), None
         except Exception as exc:
-            return None, f"IndicTrans2 CTranslate2 backend failed ({exc}); falling back to heuristic mode."
+            _LOGGER.debug("IndicTrans2 CTranslate2 failed: exception_type=%s", type(exc).__name__)
+            return None, "[mt_ct2_failed] IndicTrans2 CTranslate2 backend failed; falling back to heuristic mode."
 
     local_model_dir = os.environ.get("INDICTRANS2_MODEL_DIR")
     allow_download = os.environ.get("INDICTRANS2_AUTO_DOWNLOAD") == "1"
@@ -697,7 +701,8 @@ def _try_indictrans2(texts: list[str], source_lang: str) -> tuple[list[str] | No
         decoded = tokenizer.batch_decode(generated, skip_special_tokens=True)
         return ip.postprocess_batch(decoded, lang=target_lang), None
     except Exception as exc:
-        return None, f"IndicTrans2 Transformers backend failed ({exc}); falling back to heuristic mode."
+        _LOGGER.debug("IndicTrans2 Transformers failed: exception_type=%s", type(exc).__name__)
+        return None, "[mt_transformers_failed] IndicTrans2 Transformers backend failed; falling back to heuristic mode."
 
 
 def _normalize_phrase(text: str) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 import json
+import logging
 import math
 from pathlib import Path
 import threading
@@ -35,6 +36,41 @@ from .translate import (
     normalize_language_tag,
     translate_texts,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_SAFE_INPUT_MESSAGES = frozenset({
+    "Non-commercial assets require server startup in research mode.",
+    "chunk_id cannot accompany flush or reset.",
+    "WebSocket message must be a JSON object.",
+    "session_id must be a non-empty server-issued token.",
+    "timestamp must be finite and non-negative",
+    "Invalid chunk_kind.",
+    "chunk_id requires nonempty final text and must be 1–128 characters.",
+    "chunk_id was already used for different final text.",
+    "Pending stream text too large; flush or reset before sending more.",
+})
+
+
+def _public_input_error(exc: Exception, *, stream: bool = False) -> str:
+    message = str(exc)
+    if message in _SAFE_INPUT_MESSAGES:
+        return message
+    if message.startswith("Unsupported language tag:"):
+        return "Unsupported language tag. Use auto or a supported Flores-200 tag."
+    if message.startswith("Unsupported subtitle format:"):
+        return "Unsupported subtitle format. Use auto, srt, vtt, or text."
+    if message.startswith(("Invalid subtitle timestamp:", "Out-of-range subtitle timestamp:",
+                           "SRT cue end timestamp", "WebVTT cue end timestamp")):
+        return "Invalid subtitle timestamp or cue order. Check the subtitle timing."
+    _LOGGER.debug("Rejected API input: stream=%s exception_type=%s", stream, type(exc).__name__)
+    return ("Invalid stream request. Check source language, timestamp and caption fields." if stream else
+            "Invalid caption request. Check source language, format and subtitle timing.")
+
+
+def _public_lexicon_entry(meta: dict[str, Any]) -> dict[str, Any]:
+    # Keep fields for compatibility, but paths are operator-local, not URLs.
+    return {**meta, "pose_path": None}
+
 
 try:
     from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -197,7 +233,10 @@ def create_app(
 
     @api.get("/api/lexicon")
     def get_lexicon() -> dict[str, Any]:
-        return lexicon.summary()
+        summary = lexicon.summary()
+        return {**summary, "manifest_path": None,
+                "manifest_configured": summary["manifest_path"] is not None,
+                "entries": [_public_lexicon_entry(item) for item in summary["entries"]]}
 
     @api.get("/api/lexicon/{gloss}")
     def get_lexicon_entry(gloss: str) -> dict[str, Any]:
@@ -211,7 +250,7 @@ def create_app(
                 status_code=404,
                 detail=f"Lexicon entry not found for gloss: {gloss!r}",
             )
-        meta = entry.to_metadata()
+        meta = _public_lexicon_entry(entry.to_metadata())
         meta["attribution"] = f"{entry.source_dataset} ({entry.license})"
         return meta
 
@@ -276,7 +315,7 @@ def create_app(
         except SessionError as exc:
             raise _stream_error(exc) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_public_input_error(exc)) from exc
 
     def _process_stream_chunk(
         *,
@@ -384,7 +423,7 @@ def create_app(
         except SessionError as exc:
             raise _stream_error(exc) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_public_input_error(exc, stream=True)) from exc
 
     @api.post("/api/stream-plan")
     def stream_plan(payload: StreamPlanRequest, request: Request, response: Response) -> dict[str, Any]:
@@ -467,7 +506,7 @@ def create_app(
                     elif isinstance(exc, SessionError):
                         message, code = str(exc), exc.code
                     else:
-                        message, code = str(exc), "invalid_request"
+                        message, code = _public_input_error(exc, stream=True), "invalid_request"
                     await websocket.send_json({
                         "error": message,
                         "error_code": code,
@@ -498,7 +537,7 @@ def create_app(
         except SessionError as exc:
             raise _stream_error(exc) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=_public_input_error(exc)) from exc
 
     @api.post("/api/subtitles")
     async def upload_subtitles(
