@@ -30,7 +30,10 @@ try{
   assert.equal((await fetch('http://127.0.0.1:8000/api/health')).status,403);
   const requests=[];
   let secret;
-  const clientFetch=async(url,options)=>{
+  // Strict receiver check catches browser-style native-method invocation
+  // regression even though Node fetch itself accepts foreign receivers.
+  const clientFetch=async function(url,options){
+    assert.equal(this,undefined,'injected fetch must be called bare, not as a FixtureTransport method');
     const body=JSON.parse(options.body);
     assert.ok(url.startsWith('http://127.0.0.1:8000/api/'));
     assert.equal(options.credentials,'omit');assert.equal(options.redirect,'error');

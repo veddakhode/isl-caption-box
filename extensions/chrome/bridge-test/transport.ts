@@ -81,16 +81,29 @@ export class FixtureTransport {
   #active:AbortController|null=null;
   readonly #fetch:typeof fetch;
   readonly #diagnose:(code:string)=>void;
-  constructor(fetcher:typeof fetch=fetch,diagnose:(code:string)=>void=()=>{}){this.#fetch=fetcher;this.#diagnose=diagnose;}
+  constructor(fetcher:typeof fetch=globalThis.fetch.bind(globalThis),diagnose:(code:string)=>void=()=>{}){
+    this.#fetch=fetcher;this.#diagnose=diagnose;
+  }
   close(){this.#closed=true;this.#active?.abort();this.#active=null;this.#token=null;}
   async #request(endpoint:string,body:unknown,controller:AbortController,limit:number){
     if(this.#closed||controller.signal.aborted)throw Error('cancelled');
     const stage=endpoint.split('/').at(-1);
     this.#diagnose(`${stage}:request`);
     let response:Response;
-    try{response=await this.#fetch(API+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
-      signal:controller.signal,credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer'});}
-    catch{this.#diagnose(`${stage}:network_failed`);throw Error('unavailable');}
+    // Browser WorkerGlobalScope.fetch is a WebIDL method. Invoking unbound
+    // through this.#fetch(...) supplies a FixtureTransport receiver rather than
+    // the correct global, even though injected Node mocks tolerate that.
+    const fetcher=this.#fetch;
+    const options:RequestInit={method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:controller.signal,credentials:'omit',redirect:'error',
+      cache:'no-store',referrerPolicy:'no-referrer'};
+    try{response=await fetcher(API+endpoint,options);}
+    catch(error){
+      // Categorize without including the raw exception or request data.
+      this.#diagnose(typeof (error as Error)?.message==='string'&&/illegal invocation/i.test((error as Error).message)
+        ?`${stage}:illegal_invocation`:`${stage}:network_failed`);
+      throw Error('unavailable');
+    }
     this.#diagnose(`${stage}:http_${response.status}`);
     if(!response.ok){await response.body?.cancel().catch(()=>{});throw Error('api_unavailable');}
     const data=await readBoundedStreamPlanResponse(response,limit);

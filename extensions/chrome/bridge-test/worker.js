@@ -30,7 +30,7 @@ function acceptTop(port,top){
   const old=tabs.get(top.tabId);
   if(old)clear(old);
   if(tabs.size>=MAX_TABS){refuse(port,'proof_capacity');return;}
-  const state={top,port,epoch:newId(),instance:newId(),candidates:new Map(),selected:null,pending:null,lastSequence:0,delivered:false,timer:null,transport:new BridgeTransport.FixtureTransport(fetch,trace)};
+  const state={top,port,epoch:newId(),instance:newId(),candidates:new Map(),selected:null,pending:null,lastSequence:0,delivered:false,timer:null,transport:new BridgeTransport.FixtureTransport(undefined,trace)};
   tabs.set(top.tabId,state);
   state.timer=setTimeout(()=>clear(state),10000);
   port.onDisconnect.addListener(()=>clear(state));
