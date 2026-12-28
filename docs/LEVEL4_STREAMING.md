@@ -58,7 +58,7 @@ The token is a secret capability. Keep it in memory and send it only in JSON req
 
 ### `GET /api/streaming/capabilities`
 
-Returns current optional ASR/backend availability plus `default_max_buffer_sec`, `default_max_words`, and `l4_budget_p95_ms`. Availability probes and configured budget targets are not measured transcription or glass-to-glass performance.
+Returns current optional ASR/backend availability plus `default_max_buffer_sec`, `default_max_words`, and `l4_budget_p95_ms`. Availability probes and configured budget targets are not measured transcription or glass-to-glass performance. The `faster_whisper.model_dir` and `indic_conformer.model_dir` compatibility keys are always `null` to avoid leaking operator filesystem paths, private repository identifiers or malformed setting values. Use `model_configured` (existing local directory) and `available` instead; neither verifies weights or model quality. Explicit Faster-Whisper auto-download opt-in and internal adapter configuration are unchanged.
 
 ### `POST /api/stream-chunk` or `WS /api/ws/stream`
 

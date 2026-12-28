@@ -100,7 +100,7 @@ def _percentile(values: Sequence[float], pct: float) -> float:
 
 
 def get_asr_capabilities() -> dict[str, Any]:
-    """Honestly report installed Level-4 streaming ASR/audio/WebSocket capabilities."""
+    """Report installed capabilities without disclosing operator model paths."""
     faster_whisper_pkg = _is_module_available("faster_whisper")
     faster_whisper_model_dir = os.environ.get(FASTER_WHISPER_ENV_VAR, "").strip() or None
     faster_whisper_model_ready = _is_dir_configured(faster_whisper_model_dir)
@@ -144,7 +144,7 @@ def get_asr_capabilities() -> dict[str, Any]:
         "faster_whisper": {
             "available": faster_whisper_available,
             "package_installed": faster_whisper_pkg,
-            "model_dir": faster_whisper_model_dir,
+            "model_dir": None,  # Compatibility key; raw operator paths are private.
             "model_configured": faster_whisper_model_ready,
             "license": "MIT",
             "install_hint": fw_hint,
@@ -154,7 +154,7 @@ def get_asr_capabilities() -> dict[str, Any]:
             "packages_installed": indic_packages_ok,
             "transformers_installed": transformers_ok,
             "torch_installed": torch_ok,
-            "model_dir": indic_model_dir,
+            "model_dir": None,  # Use model_configured rather than a filesystem path.
             "model_configured": indic_model_ready,
             "default_model_id": INDIC_CONFORMER_MODEL_ID,
             "license": "MIT",
