@@ -97,6 +97,7 @@ jobs:
           node --experimental-strip-types tests/test_wrist_retarget.mjs
           node --experimental-strip-types tests/test_avatar_policy.mjs
           node --experimental-strip-types tests/test_educator_layout.mjs
+          node --experimental-strip-types tests/test_plan_validation.mjs
           test -f dist/avatar-policy.json
           test -z "$(find dist -name '*.vrm' -print -quit)"
 
@@ -130,7 +131,11 @@ jobs:
           npm install --no-save --package-lock=false playwright
           npx playwright install --with-deps chromium
           node tests/test_capture_readiness.mjs
-          node tests/test_educator.mjs
+          # Generated test-only video and calibration tone (no footage or musical material).
+          if ! command -v ffmpeg >/dev/null; then sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=lightblue:s=640x360:r=15 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 5 -c:v libvpx-vp9 -c:a libopus /tmp/isl-educator-smoke.webm
+          ISL_TEST_VIDEO=/tmp/isl-educator-smoke.webm node tests/test_educator.mjs
+          node tests/test_plan_boundary_browser.mjs
       - name: Show logs and remove ephemeral staging
         if: always()
         run: |

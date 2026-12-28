@@ -1,3 +1,4 @@
+import { PLAN_LIMITS } from './planValidation.ts';
 import type {
   CaptionPlan,
   Cue,
@@ -51,12 +52,9 @@ export function detectLanguageOffline(text: string): DetectedLanguage {
 }
 
 function parseTimestamp(raw: string): number {
-  const cleaned = raw.trim().replace(',', '.');
-  const parts = cleaned.split(':').map((p) => Number.parseFloat(p));
-  if (parts.some((n) => !Number.isFinite(n))) return 0;
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  if (parts.length === 2) return parts[0] * 60 + parts[1];
-  return parts[0] ?? 0;
+  const match = /^(?:(\d{1,2}):)?(\d{2}):(\d{2})(?:[,.](\d{1,3}))?$/.exec(raw.trim());
+  if (!match || Number(match[2]) >= 60 || Number(match[3]) >= 60) throw new Error('Invalid subtitle timestamp.');
+  return Number(match[1] ?? 0) * 3600 + Number(match[2]) * 60 + Number(match[3]) + Number('0.' + (match[4] ?? '0'));
 }
 
 export function formatSrtTime(sec: number): string {
@@ -77,7 +75,7 @@ export function parseSubtitlesOrScript(input: string): {
   if (!normalized) return { format: 'text', cues: [] };
 
   const isVtt = /^WEBVTT\b/i.test(normalized);
-  const hasArrows = /\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}/.test(normalized);
+  const hasArrows = /(?:^|\n)\s*\d{1,2}:\d{2}[^\n]*-->/.test(normalized);
 
   if (isVtt || hasArrows) {
     const body = isVtt ? normalized.replace(/^WEBVTT[^\n]*\n+/, '') : normalized;
@@ -88,11 +86,15 @@ export function parseSubtitlesOrScript(input: string): {
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean);
+      if (isVtt && /^(NOTE(?:$|\s)|STYLE$|REGION$)/.test(lines[0] ?? '')) continue;
       const timeIdx = lines.findIndex((l) => l.includes('-->'));
       if (timeIdx === -1) continue;
-      const [startRaw, endRaw] = lines[timeIdx].split('-->');
-      const start = parseTimestamp(startRaw);
-      const end = Math.max(start + 0.8, parseTimestamp((endRaw ?? '').split(/\s+/)[0] ?? ''));
+      const timing = /^\s*((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})(?:\s+.*)?$/.exec(lines[timeIdx]);
+      if (!timing) throw new Error('Invalid subtitle cue timing.');
+      const start = parseTimestamp(timing[1]);
+      const rawEnd = parseTimestamp(timing[2]);
+      if (rawEnd < start) throw new Error('Subtitle end precedes start.');
+      const end = rawEnd === start ? start + .2 : rawEnd;
       const text = lines
         .slice(timeIdx + 1)
         .join(' ')
@@ -100,6 +102,7 @@ export function parseSubtitlesOrScript(input: string): {
         .trim();
       if (text) cues.push({ start_sec: start, end_sec: end, text });
     }
+    if (!cues.length) throw new Error('No valid timed subtitle cues.');
     return { format: isVtt ? 'vtt' : 'srt', cues };
   }
 
@@ -846,6 +849,8 @@ function blendTargets(a: ProceduralTarget, b: ProceduralTarget, k: number): Proc
  * Clearly labeled as procedural_baseline — not native Deaf-signer motion capture.
  */
 export function generatePoseFramesForCues(cues: Cue[], durationSec: number, fps = 30): PoseFrame[] {
+  if (!Number.isInteger(fps) || fps < 1 || fps > 120 || !Number.isFinite(durationSec) || durationSec < 0 || durationSec > PLAN_LIMITS.seconds ||
+      cues.length > PLAN_LIMITS.cues || Math.ceil(durationSec * fps) + 1 > PLAN_LIMITS.frames) throw new Error('Preview timeline exceeds limits.');
   const frameCount = Math.max(1, Math.ceil(durationSec * fps) + 1);
   const frames: PoseFrame[] = [];
 
@@ -891,7 +896,9 @@ export function generatePoseFramesForCues(cues: Cue[], durationSec: number, fps 
 }
 
 export function buildCaptionPlanOffline(rawInput: string, fps = 30): CaptionPlan {
+  if (rawInput.length > PLAN_LIMITS.text) throw new Error('Caption text exceeds preview limit.');
   const { format, cues: rawCues } = parseSubtitlesOrScript(rawInput);
+  if (rawCues.length > PLAN_LIMITS.cues) throw new Error('Too many preview cues.');
   const fullText = rawCues.map((c) => c.text).join(' ');
   const detected = detectLanguageOffline(fullText);
 
@@ -909,7 +916,7 @@ export function buildCaptionPlanOffline(rawInput: string, fps = 30): CaptionPlan
     };
   });
 
-  const durationSec = round3(Math.max(1.5, cues[cues.length - 1]?.end_sec ?? 2.0) + 0.45);
+  const durationSec = round3(Math.max(1.5, ...(cues.length ? cues.map(c => c.end_sec) : [2.0])) + 0.45);
   const frames = generatePoseFramesForCues(cues, durationSec, fps);
   const translationBackend: TranslationBackend =
     detected.code === 'eng_Latn' ? 'identity_en' : 'heuristic_fallback';

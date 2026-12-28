@@ -1,3 +1,4 @@
+import { parseCaptionPlan } from './planValidation.ts';
 import type { CaptionPlan, ISLExportAPI, ISLExportState } from './types.ts';
 
 export interface ExportHookBindings {
@@ -18,11 +19,13 @@ export function registerExportHook(bindings: ExportHookBindings): () => void {
     getDuration: () => bindings.getDuration(),
     getFps: () => bindings.getFps(),
     setTime: (t: number) => {
-      const clamped = Number.isFinite(t) ? Math.max(0, t) : 0;
+      const clamped = Number.isFinite(t) ? Math.max(0, Math.min(bindings.getDuration(),t)) : 0;
       bindings.setTime(clamped);
     },
     loadPlan: (plan: CaptionPlan) => {
-      bindings.loadPlan(plan);
+      const validated = parseCaptionPlan(plan);
+      if (!validated) throw new Error('Rejected invalid CaptionPlan; previous plan unchanged.');
+      bindings.loadPlan(validated);
     },
     getState: () => bindings.getState(),
   };

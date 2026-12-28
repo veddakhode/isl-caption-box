@@ -68,8 +68,8 @@ try {
   assert.equal(largerVideo,Math.min(portraitAfter+10,Number(await divider.getAttribute('aria-valuemax'))));
   await divider.press('Escape');assert.equal(Number(await divider.getAttribute('aria-valuenow')),portraitBefore);
   await divider.press('ArrowDown');const savedPortrait=Number(await divider.getAttribute('aria-valuenow'));
-  await page.setViewportSize({width:1366,height:900});await page.waitForTimeout(200);assert.equal(await divider.getAttribute('aria-orientation'),'vertical');assert.equal(Number(await divider.getAttribute('aria-valuenow')),60);
-  await page.setViewportSize({width:390,height:844});await page.waitForTimeout(200);assert.equal(Number(await divider.getAttribute('aria-valuenow')),savedPortrait);
+  await page.setViewportSize({width:1366,height:900});await page.waitForFunction(()=>document.querySelector('[role=separator]')?.getAttribute('aria-orientation')==='vertical');assert.equal(Number(await divider.getAttribute('aria-valuenow')),60);
+  await page.setViewportSize({width:390,height:844});await page.waitForFunction(()=>document.querySelector('[role=separator]')?.getAttribute('aria-orientation')==='horizontal');assert.equal(Number(await divider.getAttribute('aria-valuenow')),savedPortrait);
   await page.reload({waitUntil:'load'});await page.waitForFunction(()=>window.__ISL_EXPORT_API__?.ready,undefined,{timeout:30000});await page.waitForFunction(()=>document.querySelector('[role=separator]')?.getAttribute('aria-orientation')==='horizontal');
   assert.equal(Number(await divider.getAttribute('aria-valuenow')),savedPortrait);
   const grip=await divider.boundingBox();await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);await page.mouse.down();await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2-22,{steps:3});await page.mouse.up();assert.ok(Number(await divider.getAttribute('aria-valuenow'))<savedPortrait);
@@ -105,6 +105,14 @@ try {
     await page.getByRole('button',{name:'Replay 10 seconds'}).click();await page.getByText('Hello!',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Fullscreen',exact:true}).click();await page.getByRole('button',{name:'Exit fullscreen'}).waitFor();await page.getByRole('button',{name:'Exit fullscreen'}).click();await page.getByRole('button',{name:'Fullscreen',exact:true}).waitFor();
     if(screenshots)await page.screenshot({path:path.join(screenshots,'educator-local-video-mobile.png'),fullPage:true});
+    await page.getByLabel('Choose or replace lesson video',{exact:true}).setInputFiles(fixture);
+    await page.getByText(/Sample captions are not automatically synchronized/).waitFor();
+    assert.equal(await page.getByTestId('educator-signer-content').getAttribute('aria-hidden'),'true');
+    await page.getByLabel('Load timed captions').setInputFiles({name:'not-timed.txt',mimeType:'text/plain',buffer:Buffer.from('Hello!')});
+    await page.getByText(/Sample captions are not automatically synchronized/).waitFor();
+    await page.getByLabel('Load timed captions').setInputFiles({name:'synthetic-captions.srt',mimeType:'text/plain',buffer:Buffer.from(srt)});
+    await page.getByText('Hello!',{exact:true}).waitFor();
+    console.log('Replacement media invalidates old timed captions; plain scripts cannot silently match; reattachment works');
     console.log('Local video, unmatched captions, CC/ISL availability, mute, volume, focus, speed, seek, replay and fullscreen passed');
   } else console.log('No local video fixture supplied; video-specific assertions skipped.');
   await page.getByRole('button',{name:'Studio',exact:true}).click();await page.getByRole('heading',{name:'ISL Caption Box Studio'}).waitFor();

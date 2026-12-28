@@ -14,3 +14,22 @@ The optional `?view=educator` view follows the approved Digital Educator handoff
 Run `npm run build` in `apps/web`. Start local staging (see `deploy/README.md`). In `apps/web` install Playwright locally and Chromium, then `ISL_SMOKE_URL=http://127.0.0.1:4173 node tests/test_educator.mjs`. Set `ISL_TEST_VIDEO` to an authorized local short WebM video fixture of >3 seconds to test the actual media controls; set `ISL_QA_SCREENSHOT_DIR` for private screenshots. The test checks viewport reflow, keyboard split, layout toggles, observed guard projection, default Studio and export precedence. No external media used.
 
 This is a bounded foundation, not final accessibility compliance. Remaining: reviewed avatar, mesh-level signing-envelope coverage on diverse motion, native-signer validation, broader display preference persistence, expanded keyboard shortcut settings and user evaluation, formal multi-script/contrast/assistive-technology checks, hardware performance profiling, and real educational lesson evaluation. No WCAG or ISL accuracy claim.
+
+### Caption plan boundary and lesson association
+
+External API responses and the deterministic export hook validate the v1 shape all
+the way to each pose, including finite numbers, bounded channels, cue/token/frame
+references, sampling coverage and supported provenance labels. The local preview
+accepts at most 300 seconds, 9,001 frames, 600 cues and 16,000 input characters;
+oversized or malformed plans are rejected instead of partially loading motion.
+Fetched plan JSON is capped at 64 MiB of decoded response bytes before parsing. SRT/VTT timestamps preserve their declared start/end (including whitespace and short cues). Invalid, reversed or oversized timelines are rejected.
+Legacy neural-export warnings conservatively relabel affected lexicon tokens as
+generated previews. A valid label is not evidence of native-signer verification.
+
+Changing the selected preset, editing the script, switching the API setting,
+uploading captions or replacing video invalidates older pending plan requests.
+For a local lesson video, a successfully loaded/generated **timed** plan must
+belong to the current video selection. Replacing the video clears that association;
+plain scripts, demo plans and unrelated live captions do not silently match it.
+Attach the matching SRT/VTT after selecting the lesson video. This is an explicit
+user association, not automated synchronization or proof that the captions match the speech.

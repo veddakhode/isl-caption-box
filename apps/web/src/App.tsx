@@ -27,6 +27,7 @@ import { isExportModeUrl, registerExportHook } from './exportHook.ts';
 import { LOCAL_AVATAR_URL, localAvatarSelected } from './avatarPolicy.ts';
 import { LiveStreamPanel } from './LiveStreamPanel.tsx';
 import { DigitalEducator } from './DigitalEducator.tsx';
+import { parseCaptionPlan, readPlanResponse, PLAN_LIMITS } from './planValidation.ts';
 import { SAMPLE_PLANS } from './samplePlans.ts';
 import {
   buildCaptionPlanOffline,
@@ -126,22 +127,15 @@ function parseEmbeddedCaptionMessage(data: unknown): { text: string; sourceLang?
   return { text, sourceLang };
 }
 
-function isCaptionPlanPayload(data: unknown): data is CaptionPlan {
-  if (typeof data !== 'object' || data === null || Array.isArray(data)) return false;
-  const record = data as Record<string, unknown>;
-  return (
-    record.version === '1.0.0' &&
-    typeof record.source_language === 'string' &&
-    typeof record.source_language_label === 'string' &&
-    typeof record.translation_backend === 'string' &&
-    typeof record.fps === 'number' &&
-    Number.isFinite(record.fps) &&
-    typeof record.duration_sec === 'number' &&
-    Number.isFinite(record.duration_sec) &&
-    Array.isArray(record.cues) &&
-    Array.isArray(record.frames) &&
-    Array.isArray(record.warnings)
-  );
+function boundedOfflinePlan(text: string): CaptionPlan {
+  if (text.length > PLAN_LIMITS.text) throw new Error('Caption text is too long.');
+  const { cues } = parseSubtitlesOrScript(text);
+  const duration = Math.max(1.5, ...cues.map(c => c.end_sec)) + .45;
+  if (cues.length > PLAN_LIMITS.cues || !Number.isFinite(duration) || duration > PLAN_LIMITS.seconds ||
+      Math.ceil(duration * 30) + 1 > PLAN_LIMITS.frames) throw new Error('Caption timeline exceeds the preview limit.');
+  const result = buildCaptionPlanOffline(text, 30);
+  if (!parseCaptionPlan(result)) throw new Error('Caption timeline is invalid.');
+  return result;
 }
 
 type PlanApiResult =
@@ -168,8 +162,8 @@ async function requestPipelinePlan(
       signal: controller.signal,
     });
     if (response.ok) {
-      const payload = await response.json().catch(() => null);
-      if (isCaptionPlanPayload(payload)) {
+      const payload = await readPlanResponse(response);
+      if (payload) {
         return { ok: true, plan: payload };
       }
       return {
@@ -179,8 +173,7 @@ async function requestPipelinePlan(
       };
     }
     if (response.status >= 400 && response.status < 500) {
-      const errBody = (await response.json().catch(() => null)) as { detail?: string } | null;
-      const detail = errBody?.detail ? `: ${errBody.detail}` : ` (HTTP ${response.status})`;
+      const detail = ` (HTTP ${response.status})`;
       return {
         ok: false,
         apiState: 'online',
@@ -229,6 +222,7 @@ export function App() {
   const [pipOffset, setPipOffset] = useState<{ x: number; y: number }>({ x: 20, y: 20 });
 
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [captionAssociation, setCaptionAssociation] = useState<{videoUrl: string; plan: CaptionPlan} | null>(null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [videoName, setVideoName] = useState<string | null>(null);
   const [videoDuration, setVideoDuration] = useState(0);
@@ -258,6 +252,11 @@ export function App() {
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
   const [isRigReady, setIsRigReady] = useState<boolean>(false);
   const planRequestSeqRef = useRef<number>(0);
+  const invalidatePlanRequest = useCallback(() => {
+    ++planRequestSeqRef.current;
+    setIsGenerating(false);
+  }, []);
+
 
   const exportCommand = useMemo(
     () =>
@@ -299,6 +298,7 @@ export function App() {
         stageRef.current?.renderTimeExact(t, true);
       },
       loadPlan: (nextPlan: CaptionPlan) => {
+        invalidatePlanRequest();
         flushSync(() => {
           setPlan(nextPlan);
           setSelectedPreset('custom');
@@ -326,7 +326,7 @@ export function App() {
         },
     });
     return unregister;
-  }, [plan, avatarStatus.name, exportMode]);
+  }, [plan, avatarStatus.name, exportMode, invalidatePlanRequest]);
 
   // Receive live caption updates from the Chrome extension's 3D iframe drawer or same-origin host.
   useEffect(() => {
@@ -341,7 +341,10 @@ export function App() {
       if (dedupeKey === lastEmbeddedKeyRef.current) return;
       lastEmbeddedKeyRef.current = dedupeKey;
 
-      const nextPlan = buildCaptionPlanOffline(parsed.text, 30);
+      let nextPlan: CaptionPlan;
+      try { nextPlan = boundedOfflinePlan(parsed.text); }
+      catch { setPlannerNotice('Caption update rejected; previous preview unchanged.'); return; }
+      invalidatePlanRequest();
       setPlan(nextPlan);
       setSelectedPreset('live');
       setScriptInput(parsed.text);
@@ -356,7 +359,7 @@ export function App() {
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [exportMode]);
+  }, [exportMode, invalidatePlanRequest]);
 
   // Clean up object URL for uploaded video on replace/unmount.
   useEffect(() => {
@@ -373,6 +376,7 @@ export function App() {
   // Probe optional Python backend when toggle is flipped ON.
   const handleToggleApi = useCallback(async (checked: boolean) => {
     const seq = ++healthCheckSeqRef.current;
+    invalidatePlanRequest();
     setUsePipelineApi(checked);
     setPlannerNotice(null);
     if (!checked) {
@@ -414,7 +418,7 @@ export function App() {
     } finally {
       window.clearTimeout(timer);
     }
-  }, []);
+  }, [invalidatePlanRequest]);
 
   const seekTo = useCallback(
     (timeSec: number) => {
@@ -464,6 +468,7 @@ export function App() {
   const handleSelectPreset = useCallback((presetId: string) => {
     const entry = SAMPLE_PLANS.find((p) => p.id === presetId);
     if (!entry) return;
+    invalidatePlanRequest();
     setSelectedPreset(presetId);
     setPlan(entry.plan);
     setScriptInput(entry.plan.cues.map((c) => c.source_text).join('\n'));
@@ -472,7 +477,7 @@ export function App() {
     videoRef.current?.pause();
     currentTimeRef.current = 0;
     setCurrentTime(0);
-  }, []);
+  }, [invalidatePlanRequest]);
 
   const handleGeneratePlan = useCallback(async () => {
     const trimmed = scriptInput.trim();
@@ -484,15 +489,16 @@ export function App() {
     const seq = ++planRequestSeqRef.current;
     setIsGenerating(true);
     setPlannerNotice(null);
-    const parsed = parseSubtitlesOrScript(trimmed);
-
     try {
+      if (trimmed.length > PLAN_LIMITS.text) throw new Error('Caption text is too long.');
+      const parsed = parseSubtitlesOrScript(trimmed);
       if (usePipelineApi) {
         const result = await requestPipelinePlan(trimmed, parsed.format, 'auto');
         if (seq !== planRequestSeqRef.current) return;
         if (result.ok) {
           setApiState('online');
           setPlan(result.plan);
+          setCaptionAssociation(videoUrl && parsed.format !== 'text' ? {videoUrl, plan: result.plan} : null);
           setSelectedPreset('api');
           setIsPlaying(false);
           videoRef.current?.pause();
@@ -507,18 +513,21 @@ export function App() {
         setPlannerNotice(result.notice);
       }
 
-      const localPlan = buildCaptionPlanOffline(trimmed, 30);
+      const localPlan = boundedOfflinePlan(trimmed);
       setPlan(localPlan);
+      setCaptionAssociation(videoUrl && parsed.format !== 'text' ? {videoUrl, plan: localPlan} : null);
       setSelectedPreset('custom');
       setIsPlaying(false);
       currentTimeRef.current = 0;
       setCurrentTime(0);
+    } catch {
+      if (seq === planRequestSeqRef.current) setPlannerNotice('Caption plan rejected. Split the clip or correct timestamps; previous preview unchanged.');
     } finally {
       if (seq === planRequestSeqRef.current) {
         setIsGenerating(false);
       }
     }
-  }, [scriptInput, usePipelineApi]);
+  }, [scriptInput, usePipelineApi, videoUrl]);
 
   const handleSelectStreamClause = useCallback(
     async (clause: StreamClause) => {
@@ -532,8 +541,8 @@ export function App() {
 
       if (usePipelineApi) {
         setIsGenerating(true);
-        const parsed = parseSubtitlesOrScript(clauseText);
         try {
+          const parsed = parseSubtitlesOrScript(clauseText);
           const result = await requestPipelinePlan(
             clauseText,
             parsed.format,
@@ -554,6 +563,12 @@ export function App() {
           }
           setApiState(result.apiState);
           setPlannerNotice(result.notice);
+        } catch {
+          if (seq === planRequestSeqRef.current) {
+            setIsPlaying(false);
+            setPlannerNotice('Live clause rejected; previous preview unchanged.');
+          }
+          return;
         } finally {
           if (seq === planRequestSeqRef.current) {
             setIsGenerating(false);
@@ -561,7 +576,13 @@ export function App() {
         }
       }
 
-      const localPlan = buildCaptionPlanOffline(clauseText, 30);
+      let localPlan: CaptionPlan;
+      try { localPlan = boundedOfflinePlan(clauseText); }
+      catch {
+        setIsPlaying(false);
+        setPlannerNotice('Live clause rejected; previous preview unchanged.');
+        return;
+      }
       setPlan(localPlan);
       setSelectedPreset('live');
       currentTimeRef.current = 0;
@@ -577,24 +598,38 @@ export function App() {
   const handleSubtitleUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
+    invalidatePlanRequest();
+    const seq = planRequestSeqRef.current;
+    e.target.value = '';
+    let text: string, localPlan: CaptionPlan;
+    try {
+      if (file.size > PLAN_LIMITS.text * 4) throw new Error('Caption file too large.');
+      text = await file.text();
+      if (seq !== planRequestSeqRef.current) return;
+      localPlan = boundedOfflinePlan(text);
+    } catch {
+      if (seq === planRequestSeqRef.current) setPlannerNotice('Caption file rejected. Split the clip or correct timestamps; previous preview unchanged.');
+      return;
+    }
     videoRef.current?.pause();
     if (videoRef.current && Number.isFinite(videoRef.current.duration)) videoRef.current.currentTime = 0;
     setScriptInput(text);
-    const localPlan = buildCaptionPlanOffline(text, 30);
     setPlan(localPlan);
+    setCaptionAssociation(videoUrl && parseSubtitlesOrScript(text).format !== 'text' ? {videoUrl, plan: localPlan} : null);
     setSelectedPreset('custom');
     setIsPlaying(false);
     currentTimeRef.current = 0;
     setCurrentTime(0);
     setPlannerNotice(`Loaded ${file.name} (${localPlan.cues.length} cues detected).`);
-    e.target.value = '';
-  }, []);
+  }, [invalidatePlanRequest, videoUrl]);
 
   const handleVideoUpload = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       if (!file) return;
+      invalidatePlanRequest();
+      setCaptionAssociation(null);
+      setPlannerNotice(null);
       if (videoUrl) URL.revokeObjectURL(videoUrl);
       const nextUrl = URL.createObjectURL(file);
       videoRef.current?.pause(); setVideoDuration(0); setEducatorPlaybackError(null);
@@ -606,10 +641,13 @@ export function App() {
       setCurrentTime(0);
       e.target.value = '';
     },
-    [videoUrl],
+    [videoUrl, invalidatePlanRequest],
   );
 
   const handleClearVideo = useCallback(() => {
+    invalidatePlanRequest();
+    setCaptionAssociation(null);
+    setPlannerNotice(null);
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     videoRef.current?.pause();
     setVideoDuration(0); setEducatorPlaybackError(null);
@@ -617,7 +655,7 @@ export function App() {
     setVideoName(null);
     setVideoEl(null);
     setIsPlaying(false);
-  }, [videoUrl]);
+  }, [videoUrl, invalidatePlanRequest]);
 
   const changePlayerView = useCallback((next: boolean) => {
     videoRef.current?.pause(); setIsPlaying(false); setIsRigReady(false); setEducatorRenderError(null);
@@ -751,8 +789,8 @@ export function App() {
   }
 
   if (educatorMode) {
-    return <DigitalEducator plan={plan} planUsable={!videoUrl || !SAMPLE_PLANS.some(sample => sample.id === selectedPreset)} videoUrl={videoUrl} videoName={videoName} videoElement={videoEl} videoDuration={videoDuration}
-      duration={educatorDuration} time={currentTime} playing={isPlaying} rate={playbackRate} playbackError={educatorPlaybackError}
+    return <DigitalEducator plan={plan} planUsable={!videoUrl || (captionAssociation?.videoUrl === videoUrl && captionAssociation.plan === plan)} videoUrl={videoUrl} videoName={videoName} videoElement={videoEl} videoDuration={videoDuration}
+      duration={educatorDuration} time={currentTime} playing={isPlaying} rate={playbackRate} playbackError={educatorPlaybackError} captionNotice={plannerNotice}
       avatar={avatarStatus} rigReady={isRigReady} renderError={educatorRenderError} onStudio={() => changePlayerView(false)}
       onVideoRef={handleVideoRef} onVideoMetadata={handleEducatorMetadata} onVideoTime={handleEducatorVideoTime}
       onVideoEnd={handleEducatorVideoEnd} onVideoError={handleEducatorVideoError} onUploadVideo={handleVideoUpload}
@@ -1215,7 +1253,7 @@ export function App() {
                   className="script-textarea"
                   rows={6}
                   value={scriptInput}
-                  onChange={(e) => setScriptInput(e.target.value)}
+                  onChange={(e) => { invalidatePlanRequest(); setScriptInput(e.target.value); }}
                   placeholder="Paste English or Indic script, or .srt / .vtt subtitle content..."
                   aria-label="Script or subtitle text"
                 />
@@ -1271,6 +1309,7 @@ export function App() {
               aria-labelledby="tab-live"
               className="tab-stack"
             >
+              {plannerNotice && <div className="notice-banner notice-banner--amber" role="status">{plannerNotice}</div>}
               <LiveStreamPanel
                 onSelectClause={(clause) => {
                   void handleSelectStreamClause(clause);
