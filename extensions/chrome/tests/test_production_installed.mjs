@@ -19,6 +19,7 @@ const temp=fs.mkdtempSync(path.join(os.tmpdir(),'isl-prod-installed-'));
 const main='https://www.youtube.com/watch?v=synthetic-a',next='https://www.youtube.com/watch?v=synthetic-next',mobile='https://m.youtube.com/watch?v=synthetic-b',nested='https://www.youtube.com/watch?v=synthetic-sibling',other='https://unrelated.invalid/synthetic';
 const fixture=(caption='Synthetic first')=>`<!doctype html><html><body><div id="movie_player" class="html5-video-player" style="width:780px;height:440px;position:relative"><div class="ytp-caption-window-container"><span class="ytp-caption-segment">${caption}</span></div></div></body></html>`;
 const requests=[],faults=[],unexpected=[],external=[];let context,origin=null;
+const routeCounts={allowedLoopback:0,blockedLoopback:0,blockedExternal:0};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const until=async(fn,msg,ms=6000)=>{const start=Date.now();while(Date.now()-start<ms){if(fn())return;await sleep(25);}throw Error(msg);};
 const translations=()=>requests.filter(x=>x.kind==='translation');
@@ -70,6 +71,10 @@ try{
   if(url===nested)return route.fulfill({contentType:'text/html',body:fixture('Synthetic hostile sibling')});
   if(url===other)return route.fulfill({contentType:'text/html',body:fixture('Synthetic unrelated site')});
   if(url.startsWith('chrome-extension://')||url.startsWith('about:'))return route.continue();
+  // The actual extension worker fetches these exact fixture URLs. Playwright
+  // may route service-worker requests too; do not self-block the test API.
+  if(['http://127.0.0.1:8000/api/translate','http://127.0.0.1:8000/api/health'].includes(url)){routeCounts.allowedLoopback++;return route.continue();}
+  if(url.startsWith('http://127.0.0.1:8000/'))routeCounts.blockedLoopback++;else routeCounts.blockedExternal++;
   external.push(url);return route.abort();
  });
  const worker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker',{timeout:15000});// Node URL gives null for chrome-extension; use protocol and host explicitly.
@@ -114,4 +119,4 @@ try{
  }
  assert.deepEqual(faults,[]);assert.deepEqual(unexpected,[]);assert.equal(external.filter(u=>!u.endsWith('/favicon.ico')).length,0);
  console.log('ACTUAL production manifest synthetic installed MV3 test passed: unchanged extension, extension-owned popup document opt-in/out (toolbar health intentionally not claimed), storage, isolated top frames/tabs, local bounded HTTP, stale cancellation and actual worker stop/reload, unavailable/oversize/mismatch/redirect fallback, no avatar bridge or external network.');
-}finally{if(context)await context.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));fs.rmSync(temp,{recursive:true,force:true});}
+}finally{console.log('Synthetic fixture routing counts (categorical only):',JSON.stringify(routeCounts));if(context)await context.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));fs.rmSync(temp,{recursive:true,force:true});}
