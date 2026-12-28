@@ -184,6 +184,36 @@ jobs:
       - name: Verify actual unpacked proof extension in temporary Chromium profile
         run: node extensions/chrome/proof/test-proof-installed.mjs
 
+  extension-bridge-b1-fixture:
+    name: Private extension B1 synthetic authoritative transport
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+      - name: Install local API test dependencies (no captured assets)
+        run: python -m pip install -e 'packages/pipeline[api]'
+      - name: Install full Playwright Chromium
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+      - name: Check B1 syntax and real loopback API using synthetic neutral fixtures
+        run: |
+          for f in extensions/chrome/bridge-test/*.js extensions/chrome/bridge-test/*.mjs; do
+            node --check "$f"
+          done
+          node extensions/chrome/bridge-test/test-registry.mjs
+          node extensions/chrome/bridge-test/test-transport.mjs
+      - name: Actual unpacked B1 and local synthetic API gate
+        run: node extensions/chrome/bridge-test/test-installed.mjs
+
   scripts-and-extension:
     name: Scripts, JSON, and optional modules
     runs-on: ubuntu-latest
