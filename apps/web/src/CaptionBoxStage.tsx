@@ -810,13 +810,33 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       [positionCamera],
     );
 
+    // The lesson panel is intentionally 0×0 while ISL is switched off.
+    // Do not replace the last visible fit with a fabricated 160×160 profile.
+    // Observe actual visible dimensions before rendering, too: ResizeObserver
+    // delivery can lag a UI toggle or exact seek by a frame.
+    const syncLessonSurface = useCallback((renderer: THREE.WebGLRenderer, camera: THREE.PerspectiveCamera, container: HTMLDivElement): boolean => {
+      const actualWidth=container.clientWidth,actualHeight=container.clientHeight;
+      if(actualWidth===0||actualHeight===0||(actualWidth<=1&&actualHeight<=1))return false;
+      const width=Math.max(160,actualWidth),height=Math.max(160,actualHeight);
+      const previous=lessonSizeRef.current;
+      if(previous.width!==width||previous.height!==height){
+        renderer.setSize(width,height,false);
+        applyCameraFraming(camera,width,height,true);
+      }
+      return true;
+    },[applyCameraFraming]);
+
     const refreshRigEnvelope = useCallback(
       (rig: HumanoidRigAdapter, camera: THREE.PerspectiveCamera, snapDistance = true) => {
         envelopeRef.current = computeSigningEnvelopeFromRig(rig, exportModeRef.current);
         const c = containerRef.current;
+        if(cameraProfileRef.current==='lesson_eye_level'){
+          if(c&&rendererRef.current)syncLessonSurface(rendererRef.current,camera,c);
+          return;
+        }
         applyCameraFraming(camera, c?.clientWidth || 340, c?.clientHeight || 300, snapDistance);
       },
-      [applyCameraFraming],
+      [applyCameraFraming,syncLessonSurface],
     );
 
     const [webglError, setWebglError] = useState<string | null>(null);
@@ -867,6 +887,9 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
 
         let lessonSafe=true,lessonResampled=false;
         const lesson=cameraProfileRef.current==='lesson_eye_level';
+        // Reading two client dimensions is bounded; GPU backing allocation
+        // and plan/aspect refit occur only on an actual geometry change.
+        if(lesson&&renderer&&camera&&containerRef.current)syncLessonSurface(renderer,camera,containerRef.current);
         if (rig) {
           if(lesson&&camera){
             try{
@@ -971,6 +994,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         currentTimeRef,
         positionCamera,
         syncOverlay,
+        syncLessonSurface,
         updateTrails,
         verifyAndClampCameraNdc,
       ],
@@ -1035,6 +1059,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
 
       rigReadyRef.current = false; selectionSettledRef.current = false; avatarErrorRef.current = null;
       lessonRigRef.current=null;lessonAttemptRef.current=null;lessonPlanRef.current=null;lessonFitRef.current=null;lessonMetricsRef.current=undefined;lessonErrorRef.current=null;
+      lessonSizeRef.current={width:0,height:0};
       onReadyChangeRef.current?.(false);
       let renderer: THREE.WebGLRenderer;
       try {
@@ -1125,10 +1150,14 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       cameraRef.current = camera;
 
       const updateSize = () => {
-        const w = Math.max(160, container.clientWidth);
-        const h = Math.max(160, container.clientHeight);
-        renderer.setSize(w, h, false);
-        applyCameraFraming(camera, w, h, true);
+        if(cameraProfileRef.current==='lesson_eye_level'){
+          if(!syncLessonSurface(renderer,camera,container))return;
+        }else{
+          const w = Math.max(160, container.clientWidth);
+          const h = Math.max(160, container.clientHeight);
+          renderer.setSize(w, h, false);
+          applyCameraFraming(camera, w, h, true);
+        }
         renderSceneAtTime(currentTimeRef.current, 1 / 30, true, false);
       };
 
@@ -1170,7 +1199,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         sceneRef.current = null;
         cameraRef.current = null;
       };
-    }, [applyCameraFraming, currentTimeRef, renderSceneAtTime]);
+    }, [applyCameraFraming, currentTimeRef, renderSceneAtTime,syncLessonSurface]);
 
     // Update hand-clarity lighting, shirt tint & motion-trail visibility live without recreating the WebGL scene.
     useEffect(() => {

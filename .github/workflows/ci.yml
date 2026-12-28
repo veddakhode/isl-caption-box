@@ -142,6 +142,7 @@ jobs:
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=lightblue:s=640x360:r=15 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 5 -c:v libvpx-vp9 -c:a libopus /tmp/isl-educator-smoke.webm
           ISL_TEST_VIDEO=/tmp/isl-educator-smoke.webm node tests/test_educator.mjs
           node tests/test_educator_camera_browser.mjs
+          node tests/test_educator_resize_regression.mjs
           node tests/test_plan_boundary_browser.mjs
           node tests/test_live_avatar_viewport.mjs
           node tests/test_live_stream_client.mjs
