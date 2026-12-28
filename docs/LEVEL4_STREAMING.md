@@ -91,6 +91,18 @@ Latency tracker `within_l4_budget` is unknown (`null`) without a paired sample c
 
 For client regression testing from `apps/web` after installing dependencies and Playwright Chromium, run `node tests/test_live_stream_client.mjs` (optional `CHROMIUM_PATH` for an installed browser). This uses local Vite + Chromium with synthetic speech/transport responses; real backend endpoints are verified separately.
 
+### `POST /api/stream-plan` (captured-pose preview only)
+
+Each normal streaming response includes an additive integer `stream_generation` (initially 0; reset increments it). A queue client can request exactly one previously emitted cue, **not** submit its own gloss, language, pose data or license options:
+
+```json
+{"session_id":"<opaque server-issued token>","stream_generation":0,"cue_index":1,"fps":30}
+```
+
+The response includes the same generation, cue index/ID, source and English caption, warnings and either `render_status: "captured_preview"` with a one-cue `plan` or `render_status: "text_only"` with `plan: null`. The latter is expected when even one token lacks its originally selected, currently permitted captured pose. The plan rebases exact emitted token timing to clip zero and does not retranslate or promote procedural placeholders into signs. Captured preview does not establish native-signer accuracy. The current client does not yet automatically queue or play these previews.
+
+Only the owning session capability (and browser origin when bound) can retrieve the server-owned metadata. Cache stores at most 32 clauses and 128,000 serialized metadata bytes per session for 180 seconds, never full frame plans. A missing future cue is 404; evicted/expired/oversized or skipped prior cue is 410; reset generation mismatch or concurrent mutation is 409. The stream session's idle TTL still applies. Frame generation uses a bounded server work slot and happens outside the session lease; before returning, it rechecks the requested cue and generation to discard stale reset/eviction results. Client must still discard stale asynchronous responses on its own reset/disconnect. Full preview clips are limited to 30 seconds and 60 FPS, in addition to existing service limits. Retry with the same session/generation/cue is read-only; no emitted cue is replayed automatically. All plan responses use `Cache-Control: no-store`.
+
 ### Request limits
 
 Max HTTP body 256,000 bytes (including multipart), max script text 16,000 characters, max stream chunk 2,000 characters, max WS JSON frame 16,384 bytes, max pending stream text 8,000 characters. The plan API rejects over 600 cues, 300 seconds or 9,001 generated frames before frame allocation. Two expensive jobs may execute concurrently; excess work fails quickly. Body read and WS idle timers bound input waiting; a model computation already running is not forcibly canceled. Split long inputs into smaller clips.

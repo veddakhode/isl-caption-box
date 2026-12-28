@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from .gloss import LexiconLookup, gloss_for_translation, pose_preview_warnings
 from .schema import GlossToken, NMMTag, _r
+from .stream_plan import StreamPlanCache
 from .subtitles import _ABBREVIATIONS, _WORD_TOKEN_RE
 from .translate import translate_texts
 
@@ -137,6 +138,7 @@ class StreamUpdate:
     pending_word_count: int
     deduplicated_words: int
     buffer_age_sec: float
+    stream_generation: int = 0
 
     @property
     def flushed(self) -> bool:
@@ -145,6 +147,7 @@ class StreamUpdate:
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
+            "stream_generation": self.stream_generation,
             "flushed": self.flushed,
             "emitted": [clause.to_dict() for clause in self.emitted],
             "pending_text": self.pending_text,
@@ -206,6 +209,7 @@ class StreamingClauseBuffer:
         self._next_start_sec: float = 0.0
         self._recent_norm_words: list[str] = []
         self._final_ids: OrderedDict[str, str] = OrderedDict()
+        self.plan_cache = StreamPlanCache()
 
     def _resolve_timestamp(self, timestamp: float | None) -> float:
         now = time.monotonic()
@@ -357,6 +361,7 @@ class StreamingClauseBuffer:
                     self.session_id, [], self._pending_text, _count_words(self._pending_text),
                     _count_words(text), max(0.0, self._last_ts - self._buffer_start_ts)
                     if self._buffer_start_ts is not None else 0.0,
+                    self.plan_cache.generation,
                 )
         # Bound a session's retained caption text even when a caller supplies
         # many tiny timestamped chunks without sentence boundaries.
@@ -408,8 +413,11 @@ class StreamingClauseBuffer:
             self._final_ids[chunk_id] = digest
             while len(self._final_ids) > 256:
                 self._final_ids.popitem(last=False)
+        for clause in emitted:
+            self.plan_cache.remember(clause, self.lexicon)
         return StreamUpdate(
             session_id=self.session_id,
+            stream_generation=self.plan_cache.generation,
             emitted=emitted,
             pending_text=self._pending_text,
             pending_word_count=_count_words(self._pending_text) if self._pending_text else 0,
@@ -426,8 +434,11 @@ class StreamingClauseBuffer:
             emitted.append(self._emit_clause(self._pending_text, "manual_flush", buf_start))
             self._pending_text = ""
             self._buffer_start_ts = None
+        for clause in emitted:
+            self.plan_cache.remember(clause, self.lexicon)
         return StreamUpdate(
             session_id=self.session_id,
+            stream_generation=self.plan_cache.generation,
             emitted=emitted,
             pending_text="",
             pending_word_count=0,
@@ -446,6 +457,7 @@ class StreamingClauseBuffer:
         self._next_start_sec = 0.0
         self._recent_norm_words.clear()
         self._final_ids.clear()
+        self.plan_cache.reset()
 
 
 class StreamingSessionManager:

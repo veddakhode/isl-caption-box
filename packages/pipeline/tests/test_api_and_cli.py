@@ -150,6 +150,7 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
     assert r_reset.status_code == 200
     assert r_reset.json() == {
         "session_id": edge_session,
+        "stream_generation": 1,
         "flushed": False,
         "emitted": [],
         "pending_text": "",
