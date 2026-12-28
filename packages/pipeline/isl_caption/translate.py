@@ -621,24 +621,72 @@ def detect_language(text: str, use_indiclid: bool = True) -> tuple[str, str, lis
     return route.language, route.detector_backend, [route.warning] if route.warning else []
 
 
+@dataclass(frozen=True, slots=True)
+class _MTConfig:
+    """Operator-selected runtime configuration, never sent to callers/logs."""
+    backend: str
+    model_target: str
+    tokenizer_target: str
+    local_only: bool
+
+
+def _existing_local_directory(value: str | None) -> str | None:
+    """Resolve only actual directories; a repository ID is not a local model."""
+    if not value:
+        return None
+    try:
+        resolved = os.path.realpath(value)
+        return resolved if os.path.isdir(resolved) else None
+    except (OSError, ValueError):
+        return None
+
+
+_MT_LOCAL_CONFIG_WARNING = (
+    "[mt_local_config_invalid] IndicTrans2 local-only configuration requires existing model and "
+    "tokenizer directories; falling back to heuristic mode."
+)
+
+
+def _resolve_mt_config() -> tuple[_MTConfig | None, str | None]:
+    """Select the same backend for capability and inference, without loading it.
+
+    Explicit legacy download opt-in retains its prior targets. Otherwise every
+    Hugging Face loader target must be an existing local directory.
+    """
+    allow_download = os.environ.get("INDICTRANS2_AUTO_DOWNLOAD") == "1"
+    ct2 = os.environ.get("INDICTRANS2_CT2_DIR")
+    model = os.environ.get("INDICTRANS2_MODEL_DIR")
+    local_ct2 = _existing_local_directory(ct2)
+    if local_ct2:
+        tokenizer = os.environ.get("INDICTRANS2_TOKENIZER", ct2)
+        if allow_download:
+            return _MTConfig("ct2", ct2, tokenizer, False), None
+        local_tokenizer = _existing_local_directory(tokenizer)
+        if local_tokenizer is None:
+            return None, _MT_LOCAL_CONFIG_WARNING
+        return _MTConfig("ct2", local_ct2, local_tokenizer, True), None
+    if allow_download:
+        target = model or "ai4bharat/indictrans2-indic-en-dist-200M"
+        return _MTConfig("transformers", target, target, False), None
+    local_model = _existing_local_directory(model)
+    if local_model:
+        return _MTConfig("transformers", local_model, local_model, True), None
+    return None, _MT_LOCAL_CONFIG_WARNING if ct2 or model else None
+
+
 def is_neural_translation_available() -> bool:
-    """Return True if optional IndicTrans2 runtime packages appear available."""
+    """Probe selected configuration and optional packages, not weight integrity."""
+    config, _ = _resolve_mt_config()
+    if config is None:
+        return False
     try:
         import IndicTransToolkit  # type: ignore[import-not-found]  # noqa: F401
-    except ImportError:
-        return False
-    ct2_dir = os.environ.get("INDICTRANS2_CT2_DIR")
-    if ct2_dir and os.path.isdir(ct2_dir):
-        try:
-            import ctranslate2  # type: ignore[import-not-found]  # noqa: F401
-            import transformers  # type: ignore[import-not-found]  # noqa: F401
-            return True
-        except ImportError:
-            pass
-    try:
-        import torch  # type: ignore[import-not-found]  # noqa: F401
         import transformers  # type: ignore[import-not-found]  # noqa: F401
-        return bool(os.environ.get("INDICTRANS2_MODEL_DIR") or os.environ.get("INDICTRANS2_AUTO_DOWNLOAD") == "1")
+        if config.backend == "ct2":
+            import ctranslate2  # type: ignore[import-not-found]  # noqa: F401
+        else:
+            import torch  # type: ignore[import-not-found]  # noqa: F401
+        return True
     except ImportError:
         return False
 
@@ -646,26 +694,32 @@ def is_neural_translation_available() -> bool:
 def _try_indictrans2(texts: list[str], source_lang: str) -> tuple[list[str] | None, str | None]:
     """Optional IndicTrans2 (CTranslate2 INT8 or Transformers) adapter.
 
-    Returns (translations, warning_if_failed). Does not initiate network downloads unless
-    `INDICTRANS2_AUTO_DOWNLOAD=1` is explicitly enabled in the environment.
+    Returns (translations, warning_if_failed). Standard model loaders use local files
+    only unless `INDICTRANS2_AUTO_DOWNLOAD=1` is explicitly enabled. Operator-
+    reviewed executable model code is still required; loader flags are not a sandbox.
     """
+    config, warning = _resolve_mt_config()
+    if config is None:
+        return None, warning
     try:
         from IndicTransToolkit import IndicProcessor  # type: ignore[import-not-found]
     except ImportError:
         return None, None
 
     target_lang = "eng_Latn"
-    hf_token = os.environ.get("HF_TOKEN") or None
-    ct2_dir = os.environ.get("INDICTRANS2_CT2_DIR")
+    # Never pass a Hub credential to a local-only loader (including implicit
+    # cached authentication); retain explicit opt-in's existing behavior.
+    load_options = {"trust_remote_code": True, "token": False, "local_files_only": True} if config.local_only else {
+        "trust_remote_code": True, "token": os.environ.get("HF_TOKEN") or None,
+    }
 
-    if ct2_dir and os.path.isdir(ct2_dir):
+    if config.backend == "ct2":
         try:
             import ctranslate2  # type: ignore[import-not-found]
             from transformers import AutoTokenizer  # type: ignore[import-not-found]
 
-            model_id = os.environ.get("INDICTRANS2_TOKENIZER", ct2_dir)
-            tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, token=hf_token)
-            translator = ctranslate2.Translator(ct2_dir, device="cpu", compute_type="int8")
+            tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_target, **load_options)
+            translator = ctranslate2.Translator(config.model_target, device="cpu", compute_type="int8")
             ip = IndicProcessor(inference=True)
             batch = ip.preprocess_batch(texts, src_lang=source_lang, tgt_lang=target_lang)
             tokens = [tokenizer.convert_ids_to_tokens(tokenizer.encode(sent)) for sent in batch]
@@ -679,18 +733,12 @@ def _try_indictrans2(texts: list[str], source_lang: str) -> tuple[list[str] | No
             _LOGGER.debug("IndicTrans2 CTranslate2 failed: exception_type=%s", type(exc).__name__)
             return None, "[mt_ct2_failed] IndicTrans2 CTranslate2 backend failed; falling back to heuristic mode."
 
-    local_model_dir = os.environ.get("INDICTRANS2_MODEL_DIR")
-    allow_download = os.environ.get("INDICTRANS2_AUTO_DOWNLOAD") == "1"
-    if not local_model_dir and not allow_download:
-        return None, None
-
-    model_name = local_model_dir or "ai4bharat/indictrans2-indic-en-dist-200M"
     try:
         import torch  # type: ignore[import-not-found]
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer  # type: ignore[import-not-found]
 
-        tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True, token=hf_token)
-        model = AutoModelForSeq2SeqLM.from_pretrained(model_name, trust_remote_code=True, token=hf_token)
+        tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_target, **load_options)
+        model = AutoModelForSeq2SeqLM.from_pretrained(config.model_target, **load_options)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = model.to(device).eval()
         ip = IndicProcessor(inference=True)
