@@ -69,6 +69,7 @@ Use the same JSON payload on either transport:
   "session_id": "<opaque server-issued token>",
   "text": "Hello!",
   "timestamp_sec": 1.25,
+  "chunk_kind": "rolling",
   "flush": false,
   "reset": false,
   "source_lang": "auto",
@@ -82,7 +83,25 @@ Use the same JSON payload on either transport:
 
 A WS client may omit `session_id` on its first valid message, creating a fresh unique session; the reply contains that capability. Every later message on that socket is bound to that capability. A new socket can reconnect with a valid token. Never send a token through a URL. The WS reply is a plain `StreamUpdate` JSON object plus `processing_ms` (measured after receipt, not end-to-end) and `asr_available`. On invalid input, a structured response contains `error` and `error_code`. HTTP returns 404 for expired/unknown tokens, 409 for concurrent mutation of the same session, 429 for capacity, and 413/422 for size or field limits. WebSocket closes on oversized messages, forbidden browser origin/host, or 120 seconds of idle; reconnect using the same unexpired token.
 
-One accepted request per session is processed at a time; send chunks in order. A response lost on disconnect may already have changed server state, so do not automatically replay it. Explicit `flush: true` emits pending text, and `reset: true` clears pending text/timing/overlap history. These are booleans, not message type strings. No server-driven signing queue, true microphone PCM ingestion or automatic silent flush is established by this transport.
+One accepted request per session is processed at a time; send chunks in order. A response lost on disconnect may already have changed server state, so do not automatically replay it. Explicit `flush: true` emits pending text, and `reset: true` clears pending text/timing/overlap history. These are booleans, not message type strings. `chunk_kind` defaults to `rolling` for compatibility, with suffix overlap deduplication and punctuation updates on pending text. Use `chunk_kind: "final"` for independently finalized ASR chunks (including genuine identical utterances); these append normally and still use clause boundaries and time/word limits. Rolling overlap cannot infer arbitrary transcription corrections or distinguish identical new utterances without this metadata. An optional `chunk_id` (nonempty, at most 128 characters) on a final chunk protects against duplicate mutation for the most recent 256 IDs within a session, including reconnects. Reusing an ID with different text is rejected; a retry reports current pending text and does not replay already emitted clauses. Do not combine an ID with flush/reset. Reset clears retained IDs; this is not a guaranteed-delivery protocol.
+
+An empty rolling request without flush/reset is a clock tick: send it when the pending buffer reaches its time limit during silence, then consume the normal response in order. Clients must schedule the tick; the server does not send spontaneous replies or guarantee unattended silence flushing. Omitted timestamps advance by monotonic elapsed time from the last clock reading, while explicit timestamps are clamped to nondecreasing stream time. The browser Web Speech API hook now sends independently identified final results and schedules a single empty rolling tick from the latest acknowledged pending-buffer age. It waits for each WS acknowledgment before submitting the next caption, with HTTP fallback and at most one retry of a confirmed busy request or uncertain finalized request using the same payload. Uncertain rolling chunks or flush/reset operations are not automatically replayed. A recovered final retry may still miss an earlier emitted cue because the server does not replay emissions. Reset/disconnect invalidate old operations and cancel silence timers. Browser microphone final handling uses synthetic speech fixtures in tests; recognition accuracy depends on the browser. No server-driven signing queue or true microphone PCM ingestion is established by this transport.
+
+Latency tracker `within_l4_budget` is unknown (`null`) without a paired sample covering every stage. `complete_sample_count` and `complete_p95_ms` distinguish measured complete samples from estimates or partial stage timings. This is a measurement contract, not evidence that the full signing pipeline meets the target.
+
+For client regression testing from `apps/web` after installing dependencies and Playwright Chromium, run `node tests/test_live_stream_client.mjs` (optional `CHROMIUM_PATH` for an installed browser). This uses local Vite + Chromium with synthetic speech/transport responses; real backend endpoints are verified separately.
+
+### `POST /api/stream-plan` (captured-pose preview only)
+
+Each normal streaming response includes an additive integer `stream_generation` (initially 0; reset increments it). A queue client can request exactly one previously emitted cue, **not** submit its own gloss, language, pose data or license options:
+
+```json
+{"session_id":"<opaque server-issued token>","stream_generation":0,"cue_index":1,"fps":30}
+```
+
+The response includes the same generation, cue index/ID, source and English caption, warnings and either `render_status: "captured_preview"` with a one-cue `plan` or `render_status: "text_only"` with `plan: null`. The latter is expected when even one token lacks its originally selected, currently permitted captured pose. The plan rebases exact emitted token timing to clip zero and does not retranslate or promote procedural placeholders into signs. Captured preview does not establish native-signer accuracy. The current client does not yet automatically queue or play these previews.
+
+Only the owning session capability (and browser origin when bound) can retrieve the server-owned metadata. Cache stores at most 32 clauses and 128,000 serialized metadata bytes per session for 180 seconds, never full frame plans. A missing future cue is 404; evicted/expired/oversized or skipped prior cue is 410; reset generation mismatch or concurrent mutation is 409. The stream session's idle TTL still applies. Frame generation uses a bounded server work slot and happens outside the session lease; before returning, it rechecks the requested cue and generation to discard stale reset/eviction results. Client must still discard stale asynchronous responses on its own reset/disconnect. Full preview clips are limited to 30 seconds and 60 FPS, in addition to existing service limits. Retry with the same session/generation/cue is read-only; no emitted cue is replayed automatically. All plan responses use `Cache-Control: no-store`.
 
 ### Request limits
 

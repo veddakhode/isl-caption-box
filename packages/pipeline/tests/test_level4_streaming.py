@@ -90,7 +90,9 @@ def test_latency_budget_tracker_percentiles_and_thresholds() -> None:
     assert empty["sample_count"] == 0
     assert empty["total_p50_ms"] == 0.0
     assert empty["total_p95_ms"] == 0.0
-    assert empty["within_l4_budget"] is True
+    assert empty["within_l4_budget"] is None
+    assert empty["complete_sample_count"] == 0
+    assert empty["complete_p95_ms"] is None
     assert set(empty["stages"].keys()) == set(LATENCY_STAGES)
 
     # Record 21 deterministic samples spanning 1000..3000 ms total.
@@ -130,7 +132,16 @@ def test_latency_budget_tracker_percentiles_and_thresholds() -> None:
     stage_only.record_stage("asr_ms", 280.0)
     stage_only_summary = stage_only.summary()
     assert stage_only_summary["total_p95_ms"] == pytest.approx(400.0, abs=1e-3)
-    assert stage_only_summary["within_l4_budget"] is True
+    assert stage_only_summary["within_l4_budget"] is None
+    assert stage_only_summary["complete_sample_count"] == 0
+
+    # Partial timings cannot turn a failed complete sample into a pass.
+    mixed = LatencyBudgetTracker()
+    mixed.record(vad_ms=1, asr_ms=1, buffer_ms=4000, mt_ms=1, pose_ms=1, render_ms=1)
+    for _ in range(20):
+        mixed.record(vad_ms=1)
+    assert mixed.summary()["within_l4_budget"] is False
+    assert mixed.summary()["complete_sample_count"] == 1
 
     # Input validation guards.
     with pytest.raises(ValueError):

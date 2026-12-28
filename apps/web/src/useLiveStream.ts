@@ -3,6 +3,9 @@ import type { GlossToken, NMMTag, PoseSource, TokenType } from './types.ts';
 
 export type LiveStreamStatus = 'idle' | 'connecting' | 'live_ws' | 'fallback_http' | 'error';
 
+type ChunkKind = 'rolling' | 'final';
+type TransportOutcome = 'ok' | 'unavailable' | 'uncertain' | 'busy' | 'handled';
+
 export type FlushReason = 'sentence_boundary' | 'max_words' | 'max_buffer_sec' | 'manual_flush';
 
 export interface StreamClause {
@@ -437,13 +440,18 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const wsTimerRef = useRef<number | null>(null);
   const connectSeqRef = useRef<number>(0);
   const intentionalCloseRef = useRef<boolean>(false);
-  const pendingWsTimingsRef = useRef<Array<{ sentAt: number; epoch: number }>>([]);
+  const pendingWsRef = useRef<{
+    sentAt: number; epoch: number; timer: number; settle: (outcome: TransportOutcome) => void;
+  } | null>(null);
+  const [silenceDeadline, setSilenceDeadline] = useState<{ at: number; epoch: number } | null>(null);
+  const finalIdRef = useRef(0);
+  const finalIdPrefixRef = useRef(globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2));
   const activeAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const streamOriginMsRef = useRef<number>(performance.now());
   const sessionEpochRef = useRef<number>(0);
   const serverSessionActiveRef = useRef<boolean>(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const sendChunkRef = useRef<(text: string) => Promise<void>>(async () => {});
+  const sendChunkRef = useRef<(text: string, kind?: ChunkKind) => Promise<void>>(async () => {});
 
   const configRef = useRef({
     endpoints,
@@ -484,7 +492,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
   const closeSocketOnly = useCallback(() => {
     clearWsTimer();
-    pendingWsTimingsRef.current = [];
+    const pending = pendingWsRef.current;
+    pendingWsRef.current = null;
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pending.settle('uncertain');
+    }
     wsOpenedRef.current = false;
     const sock = wsRef.current;
     wsRef.current = null;
@@ -513,6 +526,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const applyStreamUpdate = useCallback((update: StreamUpdate, latencyMs: number | null) => {
     if (unmountedRef.current || update.session_id !== sessionTokenRef.current) return;
     setServerPendingText(update.pending_text);
+    setSilenceDeadline(update.pending_text ? {
+      // The server decides whether the clause is ready; a small scheduling
+      // margin avoids a tight re-tick loop when timestamps are rounded.
+      at: performance.now() + Math.max(25, (configRef.current.maxBufferSec - update.buffer_age_sec) * 1000 + 25),
+      epoch: sessionEpochRef.current,
+    } : null);
     if (latencyMs !== null && Number.isFinite(latencyMs)) {
       setLastLatencyMs(Math.max(0, Math.round(latencyMs)));
     }
@@ -537,6 +556,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
       serverSessionActiveRef.current = false;
       closeSocketOnly();
       setServerPendingText('');
+      setSilenceDeadline(null);
       setEmittedClauses([]);
     }
     if (sessionTokenRef.current) return sessionTokenRef.current;
@@ -584,6 +604,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     serverSessionActiveRef.current = false;
     streamOriginMsRef.current = performance.now();
     setServerPendingText('');
+    setSilenceDeadline(null);
     setInterimText('');
     setEmittedClauses([]);
     setLastLatencyMs(null);
@@ -599,7 +620,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   }, []);
 
   const buildRequestPayload = useCallback(
-    (text: string, flushFlag: boolean, resetFlag: boolean) => {
+    (text: string, flushFlag: boolean, resetFlag: boolean, kind: ChunkKind = 'rolling', chunkId?: string) => {
       const cfg = configRef.current;
       if (sessionAudienceRef.current !== cfg.endpoints.sessionUrl) {
         throw new Error('The stream endpoint changed; reconnect before sending captions.');
@@ -608,6 +629,8 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
       return {
         session_id: sessionTokenRef.current,
         text,
+        chunk_kind: kind,
+        ...(chunkId ? { chunk_id: chunkId } : {}),
         timestamp_sec: Number(elapsedSec.toFixed(4)),
         flush: flushFlag,
         reset: resetFlag,
@@ -622,7 +645,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   );
 
   const postChunkHttp = useCallback(
-    async (text: string, flushFlag: boolean, resetFlag: boolean): Promise<void> => {
+    async (payload: ReturnType<typeof buildRequestPayload>): Promise<TransportOutcome> => {
       const cfg = configRef.current;
       const epoch = sessionEpochRef.current;
       const controller = new AbortController();
@@ -634,29 +657,30 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         const response = await fetch(cfg.endpoints.httpUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(buildRequestPayload(text, flushFlag, resetFlag)),
+          body: JSON.stringify(payload),
           signal: controller.signal,
         });
 
         const rawJson: unknown = await response.json().catch(() => null);
-        if (unmountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (unmountedRef.current || epoch !== sessionEpochRef.current ||
+            payload.session_id !== sessionTokenRef.current || cfg.endpoints.httpUrl !== configRef.current.endpoints.httpUrl) return 'handled';
 
         if (!response.ok) {
           if (response.status === 404) {
             clearExpiredSession();
             setError('Stream session expired. Previous pending captions were cleared; retry the chunk to start a new session.');
             setStatusSync('error');
-            return;
+            return 'handled';
           }
           setStatusSync('error');
           setError(extractHttpErrorDetail(rawJson, response.status));
-          return;
+          return response.status === 409 ? 'busy' : response.status >= 500 ? 'uncertain' : 'handled';
         }
 
-        if (!isStreamUpdate(rawJson)) {
+        if (!isStreamUpdate(rawJson) || rawJson.session_id !== payload.session_id) {
           setStatusSync('error');
           setError('HTTP /api/stream-chunk returned an incompatible StreamUpdate payload.');
-          return;
+          return 'uncertain';
         }
 
         serverSessionActiveRef.current = true;
@@ -664,45 +688,77 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         setStatusSync('fallback_http');
         setError(null);
         applyStreamUpdate(rawJson, latencyMs);
+        return 'ok';
       } catch (err) {
-        if (unmountedRef.current || epoch !== sessionEpochRef.current) return;
+        if (unmountedRef.current || epoch !== sessionEpochRef.current) return 'handled';
         if (err instanceof DOMException && err.name === 'AbortError') {
           setStatusSync('error');
           setError(`HTTP /api/stream-chunk timed out after ${cfg.httpTimeoutMs} ms.`);
-          return;
+          return 'uncertain';
         }
         setStatusSync('error');
         setError(
           `Could not reach streaming API at ${cfg.endpoints.httpUrl}. Ensure the Pipeline API is running.`,
         );
+        return 'uncertain';
       } finally {
         window.clearTimeout(timeoutId);
         activeAbortControllersRef.current.delete(controller);
       }
     },
-    [applyStreamUpdate, buildRequestPayload, clearExpiredSession, setStatusSync],
+    [applyStreamUpdate, clearExpiredSession, setStatusSync],
   );
 
   const sendViaWsIfOpen = useCallback(
-    (text: string, flushFlag: boolean, resetFlag: boolean): boolean => {
+    (payload: ReturnType<typeof buildRequestPayload>): Promise<TransportOutcome> => {
       const sock = wsRef.current;
-      if (!sock || sock.readyState !== WebSocket.OPEN || !sessionTokenRef.current) return false;
-      try {
-        const payload = buildRequestPayload(text, flushFlag, resetFlag);
-        pendingWsTimingsRef.current.push({ sentAt: performance.now(), epoch: sessionEpochRef.current });
-        if (pendingWsTimingsRef.current.length > 64) {
-          pendingWsTimingsRef.current.shift();
+      if (!sock || sock.readyState !== WebSocket.OPEN || !sessionTokenRef.current) return Promise.resolve('unavailable');
+      // The operation queue waits for this reply. Never drop old FIFO entries.
+      return new Promise((settle) => {
+        const epoch = sessionEpochRef.current;
+        const timer = window.setTimeout(() => {
+          if (pendingWsRef.current?.settle !== settle) return;
+          closeSocketOnly();
+          setStatusSync('fallback_http');
+          setError('WebSocket reply timed out; caption delivery is uncertain.');
+        }, configRef.current.httpTimeoutMs);
+        pendingWsRef.current = { sentAt: performance.now(), epoch, timer, settle };
+        try {
+          sock.send(JSON.stringify(payload));
+          serverSessionActiveRef.current = true;
+        } catch {
+          closeSocketOnly();
         }
-        sock.send(JSON.stringify(payload));
-        serverSessionActiveRef.current = true;
-        return true;
-      } catch {
-        pendingWsTimingsRef.current.pop();
-        return false;
-      }
+      });
     },
-    [buildRequestPayload],
+    [closeSocketOnly, setStatusSync],
   );
+
+  const deliverChunk = useCallback(async (payload: ReturnType<typeof buildRequestPayload>) => {
+    const epoch = sessionEpochRef.current;
+    const endpoint = configRef.current.endpoints.httpUrl;
+    const valid = () => !unmountedRef.current && epoch === sessionEpochRef.current &&
+      payload.session_id === sessionTokenRef.current && endpoint === configRef.current.endpoints.httpUrl;
+    let outcome = await sendViaWsIfOpen(payload);
+    if (!valid()) return;
+    if (outcome === 'unavailable') {
+      outcome = await postChunkHttp(payload);
+    }
+    if (!valid()) return;
+    if (outcome === 'busy' || (outcome === 'uncertain' && payload.chunk_kind === 'final' && payload.chunk_id)) {
+      // Exactly one retry with the identical request and ID. A busy reply
+      // means no mutation; a lost reply may already have emitted a cue.
+      const uncertain = outcome === 'uncertain';
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+      if (!valid()) return;
+      const retry = await postChunkHttp(payload);
+      if (valid() && uncertain && retry === 'ok') {
+        setError('Retried the final caption safely; a prior emitted cue may have been lost before reconnect.');
+      }
+    } else if (outcome === 'uncertain') {
+      setError('Caption delivery is uncertain. Rolling captions and flush/reset are not automatically replayed.');
+    }
+  }, [postChunkHttp, sendViaWsIfOpen]);
 
   const connect = useCallback(() => {
     if (unmountedRef.current) return;
@@ -776,9 +832,15 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
       const parsed = parseWsPayload(decoded);
       if (parsed.kind === 'control') return;
-      const pending = pendingWsTimingsRef.current.shift();
-      // Ignore old replies following an explicit local reset/disconnect.
-      if (!pending || pending.epoch !== sessionEpochRef.current) return;
+      const pending = pendingWsRef.current;
+      if (!pending) return;
+      pendingWsRef.current = null;
+      window.clearTimeout(pending.timer);
+      // Release the queue even when the reply is stale after reset.
+      if (pending.epoch !== sessionEpochRef.current) {
+        pending.settle('handled');
+        return;
+      }
       if (parsed.kind === 'error' || parsed.kind === 'invalid') {
         if (parsed.kind === 'error' && parsed.code === 'session_expired') {
           clearExpiredSession();
@@ -788,12 +850,19 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         } else {
           setError(parsed.message);
         }
+        pending.settle(parsed.kind === 'error' && parsed.code === 'session_busy' ? 'busy' : 'handled');
         return;
       }
 
+      if (parsed.update.session_id !== sessionTokenRef.current) {
+        setError('WebSocket reply did not match the active private stream session.');
+        pending.settle('uncertain');
+        return;
+      }
       const latencyMs = performance.now() - pending.sentAt;
       setError(null);
       applyStreamUpdate(parsed.update, latencyMs);
+      pending.settle('ok');
     };
 
     sock.onerror = () => {
@@ -847,37 +916,39 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     sessionEpochRef.current += 1;
     closeSocketOnly();
     abortInFlightHttp();
+    stopMic();
+    setSilenceDeadline(null);
     if (!unmountedRef.current) {
       setStatusSync('idle');
       setError(null);
     }
-  }, [abortInFlightHttp, closeSocketOnly, setStatusSync]);
+  }, [abortInFlightHttp, closeSocketOnly, setStatusSync, stopMic]);
 
   const sendChunk = useCallback(
-    (text: string): Promise<void> => {
+    (text: string, kind: ChunkKind = 'rolling'): Promise<void> => {
       const cleaned = text.trim();
       if (!cleaned || unmountedRef.current) return Promise.resolve();
       return enqueueOperation(async () => {
         if (!await ensureSession()) return;
-        if (sendViaWsIfOpen(cleaned, false, false)) return;
-        await postChunkHttp(cleaned, false, false);
+        const chunkId = kind === 'final' ? `${finalIdPrefixRef.current}-${++finalIdRef.current}` : undefined;
+        await deliverChunk(buildRequestPayload(cleaned, false, false, kind, chunkId));
       });
     },
-    [enqueueOperation, ensureSession, postChunkHttp, sendViaWsIfOpen],
+    [buildRequestPayload, deliverChunk, enqueueOperation, ensureSession],
   );
   sendChunkRef.current = sendChunk;
 
   const flush = useCallback((): Promise<void> => enqueueOperation(async () => {
     if (!sessionTokenRef.current) return;
-    if (sendViaWsIfOpen('', true, false)) return;
-    await postChunkHttp('', true, false);
-  }), [enqueueOperation, postChunkHttp, sendViaWsIfOpen]);
+    await deliverChunk(buildRequestPayload('', true, false));
+  }), [buildRequestPayload, deliverChunk, enqueueOperation]);
 
   const reset = useCallback(async (): Promise<void> => {
     if (unmountedRef.current) return;
     sessionEpochRef.current += 1;
     streamOriginMsRef.current = performance.now();
     setServerPendingText('');
+    setSilenceDeadline(null);
     setInterimText('');
     setEmittedClauses([]);
     setLastLatencyMs(null);
@@ -887,12 +958,28 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     // operations are invalidated by the epoch above.
     await enqueueOperation(async () => {
       if (!sessionTokenRef.current) return;
-      if (sendViaWsIfOpen('', false, true)) return;
       if (serverSessionActiveRef.current) {
-        await postChunkHttp('', false, true);
+        await deliverChunk(buildRequestPayload('', false, true));
       }
     });
-  }, [enqueueOperation, postChunkHttp, sendViaWsIfOpen]);
+  }, [buildRequestPayload, deliverChunk, enqueueOperation]);
+
+  // One timer per latest server response, not per word or recognition event.
+  // The server remains authoritative about whether silence has exceeded its
+  // window; each tick receives a regular ordered reply.
+  useEffect(() => {
+    if (!silenceDeadline) return;
+    const timer = window.setTimeout(() => {
+      if (silenceDeadline.epoch !== sessionEpochRef.current || !sessionTokenRef.current ||
+          sessionAudienceRef.current !== configRef.current.endpoints.sessionUrl) return;
+      void enqueueOperation(async () => {
+        if (silenceDeadline.epoch !== sessionEpochRef.current || !sessionTokenRef.current ||
+          sessionAudienceRef.current !== configRef.current.endpoints.sessionUrl) return;
+        await deliverChunk(buildRequestPayload('', false, false));
+      });
+    }, Math.max(0, silenceDeadline.at - performance.now()));
+    return () => window.clearTimeout(timer);
+  }, [silenceDeadline, buildRequestPayload, deliverChunk, enqueueOperation]);
 
   const startMic = useCallback(() => {
     if (unmountedRef.current) return;
@@ -922,8 +1009,9 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
       rec.lang = speechLang;
     }
 
+    const seenFinalIndices = new Set<number>();
     rec.onresult = (event: SpeechRecognitionEventLike) => {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || recognitionRef.current !== rec) return;
       let interim = '';
       const finals: string[] = [];
 
@@ -932,16 +1020,17 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         const transcript = result?.[0]?.transcript?.trim() ?? '';
         if (!transcript) continue;
         if (result?.isFinal) {
-          finals.push(transcript);
+          if (!seenFinalIndices.has(i)) {
+            seenFinalIndices.add(i);
+            finals.push(transcript);
+          }
         } else {
           interim = interim ? `${interim} ${transcript}` : transcript;
         }
       }
 
       setInterimText(interim);
-      if (finals.length > 0) {
-        void sendChunkRef.current(finals.join(' '));
-      }
+      for (const final of finals) void sendChunkRef.current(final, 'final');
     };
 
     rec.onerror = (event: SpeechRecognitionErrorEventLike) => {

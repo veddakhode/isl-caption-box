@@ -1,0 +1,12 @@
+<!doctype html>
+<html><meta charset="utf-8"><title>Stream hook regression harness</title><div id="root"></div>
+<script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { useLiveStream } from '../src/useLiveStream.ts';
+function Harness() {
+  window.live = useLiveStream({ maxBufferSec: 0.25, preferNeural: false, httpTimeoutMs: 500, wsTimeoutMs: 200 });
+  return React.createElement('div', null, window.live.pendingText);
+}
+createRoot(document.getElementById('root')).render(React.createElement(Harness));
+</script></html>

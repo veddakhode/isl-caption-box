@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from .asr_streaming import (
     L4_BUDGET_P95_MS,
@@ -27,6 +27,7 @@ from .service_limits import (
     check_cue_budget, configured_hosts, configured_origins,
 )
 from .service_sessions import IssuedStreamSessions, SessionError
+from .stream_plan import CACHE_TTL_SEC, MAX_CACHED_BYTES, MAX_CACHED_CLAUSES, StreamPlanLookupError, render_cached_clause
 from .subtitles import parse_subtitles
 from .translate import (
     is_neural_translation_available,
@@ -40,7 +41,7 @@ try:
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
-    from pydantic import BaseModel, Field, StrictBool, ValidationError
+    from pydantic import BaseModel, Field, StrictBool, ValidationError, conint
     from starlette.concurrency import run_in_threadpool
 
     _FASTAPI_AVAILABLE = True
@@ -66,6 +67,8 @@ try:
         session_id: str = Field(..., min_length=1, max_length=128, description="Server-issued stream session capability")
         text: str = Field(default="", max_length=MAX_STREAM_CHARS, description="Partial or rolling caption text chunk")
         timestamp_sec: float | None = Field(default=None, ge=0.0, description="Optional stream timestamp in seconds")
+        chunk_kind: Literal["rolling", "final"] = Field(default="rolling", description="Rolling caption revision or independent finalized text")
+        chunk_id: str | None = Field(default=None, min_length=1, max_length=128, description="Optional final-chunk retry identifier")
         flush: StrictBool = Field(default=False, description="Force-flush any buffered clause after ingesting text")
         reset: StrictBool = Field(default=False, description="Clear session buffer and overlap history before processing")
         source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
@@ -74,6 +77,18 @@ try:
         max_words: int = Field(default=16, ge=2, le=80)
         prefer_neural: StrictBool = Field(default=True)
         allow_non_commercial: StrictBool | None = Field(default=None)
+
+    class StreamPlanRequest(BaseModel):
+        session_id: str = Field(..., min_length=1, max_length=128)
+        stream_generation: conint(strict=True, ge=0, le=2_147_483_647)
+        cue_index: conint(strict=True, ge=1, le=2_147_483_647)
+        fps: conint(strict=True, ge=1, le=60) = 30
+
+        if hasattr(BaseModel, "model_config"):  # Pydantic v2
+            model_config = {"extra": "forbid"}
+        else:  # Pydantic v1 compatibility
+            class Config:
+                extra = "forbid"
 except ImportError:
     _FASTAPI_AVAILABLE = False
 
@@ -98,6 +113,13 @@ def create_app(
     lexicon = Lexicon(
         manifest_path=lexicon_manifest,
         allow_non_commercial=allow_non_commercial,
+    )
+    # Keep a stable per-policy lexicon within this process, so emitted
+    # capture identities can be rechecked without retaining large assets
+    # per cache entry. Runtime consent is checked again at render time.
+    commercial_lexicon = (
+        Lexicon(manifest_path=lexicon_manifest, allow_non_commercial=False)
+        if lexicon.allow_non_commercial else lexicon
     )
     stream_sessions = IssuedStreamSessions(max_sessions=256)
     work_slots = threading.BoundedSemaphore(2)
@@ -124,10 +146,7 @@ def create_app(
             raise ValueError("Non-commercial assets require server startup in research mode.")
         if effective == lexicon.allow_non_commercial:
             return lexicon
-        return Lexicon(
-            manifest_path=lexicon_manifest,
-            allow_non_commercial=effective,
-        )
+        return commercial_lexicon
 
     api = FastAPI(
         title="isl-caption-box Pipeline API",
@@ -264,6 +283,8 @@ def create_app(
         session_id: str,
         text: str,
         timestamp_sec: float | None,
+        chunk_kind: Literal["rolling", "final"],
+        chunk_id: str | None,
         flush: bool,
         reset: bool,
         source_lang: str | None,
@@ -274,6 +295,8 @@ def create_app(
         allow_non_commercial_req: bool | None,
         origin: str | None,
     ) -> dict[str, Any]:
+        if chunk_id is not None and (flush or reset):
+            raise ValueError("chunk_id cannot accompany flush or reset.")
         normalized_lang = normalize_language_tag(source_lang)
         with stream_sessions.lease(session_id, origin=origin) as buf, _job():
             active_lex = _resolve_lexicon(allow_non_commercial_req)
@@ -288,6 +311,7 @@ def create_app(
                 if not text.strip() and not flush:
                     return {
                         "session_id": session_id,
+                        "stream_generation": buf.plan_cache.generation,
                         "flushed": False,
                         "emitted": [],
                         "pending_text": "",
@@ -296,12 +320,13 @@ def create_app(
                         "buffer_age_sec": 0.0,
                     }
 
-            update = buf.push(text, timestamp=timestamp_sec)
+            update = buf.push(text, timestamp=timestamp_sec, chunk_kind=chunk_kind, chunk_id=chunk_id)
             if flush:
                 flush_update = buf.flush(timestamp=timestamp_sec)
                 merged = list(update.emitted) + list(flush_update.emitted)
                 return {
                     "session_id": session_id,
+                    "stream_generation": buf.plan_cache.generation,
                     "flushed": bool(merged),
                     "emitted": [clause.to_dict() for clause in merged],
                     "pending_text": flush_update.pending_text,
@@ -317,6 +342,11 @@ def create_app(
         caps["default_max_buffer_sec"] = L4_DEFAULT_MAX_BUFFER_SEC
         caps["default_max_words"] = L4_DEFAULT_MAX_WORDS
         caps["l4_budget_p95_ms"] = L4_BUDGET_P95_MS
+        caps["stream_plan"] = {
+            "available": True, "captured_only": True, "max_cached_clauses": MAX_CACHED_CLAUSES,
+            "max_cached_bytes": MAX_CACHED_BYTES, "cache_ttl_sec": CACHE_TTL_SEC,
+            "max_duration_sec": 30.0, "max_fps": 60,
+        }
         return caps
 
     @api.post("/api/stream-session", status_code=201)
@@ -333,6 +363,8 @@ def create_app(
             session_id=payload.session_id,
             text=payload.text,
             timestamp_sec=payload.timestamp_sec,
+            chunk_kind=payload.chunk_kind,
+            chunk_id=payload.chunk_id,
             flush=payload.flush,
             reset=payload.reset,
             source_lang=payload.source_lang,
@@ -353,6 +385,36 @@ def create_app(
             raise _stream_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/stream-plan")
+    def stream_plan(payload: StreamPlanRequest, request: Request, response: Response) -> dict[str, Any]:
+        """Read one previously emitted clause and expand its captured pose preview."""
+        response.headers["Cache-Control"] = "no-store"
+        origin = request.headers.get("origin")
+        try:
+            # Take an immutable, authorized snapshot under the session lease;
+            # expensive pose generation happens outside it.
+            with stream_sessions.lease(payload.session_id, origin=origin) as buf:
+                snapshot = buf.plan_cache.get(payload.stream_generation, payload.cue_index)
+            with _job():
+                result = render_cached_clause(
+                    snapshot, _resolve_lexicon(snapshot.allow_non_commercial), fps=payload.fps
+                )
+            # Reject a reset, eviction, or expiry while rendering rather than
+            # release an old-generation response. A concurrent mutation may
+            # yield 409; clients can retry with the same requested generation.
+            with stream_sessions.lease(payload.session_id, origin=origin) as buf:
+                if buf.plan_cache.get(payload.stream_generation, payload.cue_index) is not snapshot:
+                    raise StreamPlanLookupError("Requested cue changed; discard stale response.", 409, "stale_cue")
+            return {"stream_generation": payload.stream_generation, **result}
+        except (SessionError, StreamPlanLookupError) as exc:
+            raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)},
+                                headers={"Cache-Control": "no-store"}) from exc
+        except RequestLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc), headers={"Cache-Control": "no-store"}) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Cannot build the requested captured preview.",
+                                headers={"Cache-Control": "no-store"}) from exc
 
     @api.websocket("/api/ws/stream")
     async def stream_websocket(websocket: WebSocket) -> None:

@@ -1,0 +1,30 @@
+/** Real loopback API -> shared browser plan validator; existing SECOND capture only. */
+import assert from 'node:assert/strict';
+import {parseCaptionPlan} from '../src/planValidation.ts';
+const base=process.env.ISL_SMOKE_URL||'http://127.0.0.1:8080';
+assert.ok(['localhost','127.0.0.1'].includes(new URL(base).hostname));
+const post=async(path,body)=>{
+  const result=await fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json','Origin':base},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+  assert.ok(result.ok,`Loopback ${path}: HTTP ${result.status}`);
+  return result.json();
+};
+const normal=await post('/api/plan',{text:'Second.',fps:15,prefer_neural:false});
+assert.ok(parseCaptionPlan(normal),'Normal real captured plan rejected by frontend');
+assert.ok(normal.cues.some(c=>c.gloss_tokens.some(t=>t.gloss==='SECOND'&&t.pose_source==='lexicon')));
+const {session_id}=await post('/api/stream-session',{});
+const emit=async(text,id,timestamp_sec)=>post('/api/stream-chunk',{session_id,text,chunk_kind:'final',chunk_id:id,timestamp_sec,prefer_neural:false});
+const request=async(update)=>post('/api/stream-plan',{session_id,stream_generation:update.stream_generation,cue_index:update.emitted[0].cue_index,fps:15});
+const known=await emit('Second.','capture-fixture',1);
+assert.equal(known.emitted.length,1);
+const result=await request(known);
+assert.equal(result.render_status,'captured_preview');
+const plan=parseCaptionPlan(result.plan);
+assert.ok(plan,'Actual stream capture rejected by shared frontend validation');
+assert.equal(plan.cues[0].source_text,known.emitted[0].source_text);
+assert.deepEqual(plan.cues[0].gloss_tokens.map(t=>[t.gloss,t.pose_source]),known.emitted[0].gloss_tokens.map(t=>[t.gloss,t.pose_source]));
+assert.ok(plan.frames.length>1);
+const unknown=await emit('Quantum.','missing-fixture',3);
+const fallback=await request(unknown);
+assert.equal(fallback.render_status,'text_only');
+assert.equal(fallback.plan,null);
+console.log('Real local API normal + emitted SECOND capture both accepted by shared validator; missing capture stays text-only.');
