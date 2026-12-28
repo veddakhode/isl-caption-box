@@ -28,17 +28,24 @@ try {
     assert.ok(dimensions.sw<=dimensions.w+1 && dimensions.body<=dimensions.w+1,JSON.stringify(dimensions));
   };
   const checkFraming=async(count)=>{
-    let max=0,minTracked=99;
+    let max=0,minTracked=99,minMargin=[1,1,1,1],lastDistance=0,lookY,eyeY,aspect;
     const duration=await page.evaluate(()=>window.__ISL_EXPORT_API__.getDuration());
     for(let i=0;i<count;i++){
       const t=(duration-.05)*i/Math.max(1,count-1);
       const state=await page.evaluate(t=>{window.__ISL_EXPORT_API__.setTime(t);return window.__ISL_EXPORT_API__.getState();},t);
-      assert.ok(state.framing&&state.framing.tracked>=16,JSON.stringify(state.framing));
-      max=Math.max(max,state.framing.maxAbsNdc);minTracked=Math.min(minTracked,state.framing.tracked);
-      assert.ok(state.framing.maxAbsNdc<=.96,`guard exceeded at ${t}: ${JSON.stringify(state.framing)}`);
+      const f=state.framing;
+      assert.ok(f&&f.profile==='lesson_eye_level'&&f.safe&&f.tracked>=18&&f.supportCount>=144,JSON.stringify(state));
+      assert.equal(f.fov,38);assert.equal(f.anchorSource,'builtin_eye_geometry');assert.ok(Math.abs(f.cameraY-f.eyeY)<1e-8);
+      assert.ok(f.preflightSamples>=1&&f.preflightSamples<=48);
+      assert.ok(Math.abs(f.aspect-f.width/f.height)<1e-8 && f.minDepth>.08 && f.maxDepth<30);
+      assert.ok(f.left>=.08&&f.right>=.08&&f.top>=.10&&f.bottom>=.08,JSON.stringify(f));
+      if(i>0){assert.ok(f.distance>=lastDistance-1e-8,'camera shrank while seeking');assert.equal(f.lookY,lookY);assert.equal(f.eyeY,eyeY);assert.equal(f.aspect,aspect);}
+      lastDistance=f.distance;lookY=f.lookY;eyeY=f.eyeY;aspect=f.aspect;
+      max=Math.max(max,f.maxAbsNdc);minTracked=Math.min(minTracked,f.tracked);minMargin=minMargin.map((m,j)=>Math.min(m,[f.left,f.right,f.top,f.bottom][j]));
     }
-    await page.evaluate(()=>window.__ISL_EXPORT_API__.setTime(0));
-    return {max,minTracked,count};
+    const reverse=await page.evaluate(()=>{window.__ISL_EXPORT_API__.setTime(0);return window.__ISL_EXPORT_API__.getState().framing;});
+    assert.ok(reverse.distance>=lastDistance-1e-8);assert.equal(reverse.lookY,lookY);assert.equal(reverse.eyeY,eyeY);
+    return {max,minTracked,count,minMargin,aspect,eyeY,distance:reverse.distance};
   };
   await checkOverflow();
   const initial=Number(await divider.getAttribute('aria-valuenow'));assert.equal(initial,60);

@@ -830,7 +830,7 @@ export function App() {
       showGloss={educatorGloss} showNmm={educatorNmm} handClarity={handClarityMode} motionTrails={educatorTrails}
       onGloss={setEducatorGloss} onNmm={setEducatorNmm} onHandClarity={setHandClarityMode} onMotionTrails={setEducatorTrails}
       signer={<CaptionBoxStage ref={stageRef} plan={plan} currentTimeRef={currentTimeRef} isPlaying={isPlaying} playbackRate={playbackRate}
-        videoElement={videoEl} vrmFile={vrmFile} exportMode={false} presentation="educator" boxSize="L" showGloss={educatorGloss}
+        videoElement={videoEl} vrmFile={vrmFile} exportMode={false} presentation="educator" cameraProfile="lesson_eye_level" boxSize="L" showGloss={educatorGloss}
         showNmm={educatorNmm} showMotionTrails={educatorTrails} handClarityMode={handClarityMode} defaultAvatarUrl={selectedAvatarUrl}
         onTimeUpdate={handleEducatorStageTime} onEnded={() => setIsPlaying(false)} onAvatarInfoChange={setAvatarStatus} onReadyChange={handleEducatorReady} />}/>;
   }

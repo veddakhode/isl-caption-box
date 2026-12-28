@@ -1,3 +1,4 @@
+import { fitLessonCamera, expandLessonCamera, projectLessonSupport, lessonSampleIndices, LESSON_FOV, type LessonAnchor, type LessonFit, type SupportPoint } from './educatorCamera.ts';
 import {
   useEffect,
   useRef,
@@ -52,6 +53,8 @@ export interface CaptionBoxStageProps {
   vrmFile: File | null;
   exportMode: boolean;
   presentation?: "studio" | "educator";
+  /** Opt-in only for the Digital Educator lesson player, not live/export. */
+  cameraProfile?: "lesson_eye_level" | "legacy";
   boxSize: BoxSize;
   showGloss: boolean;
   showNmm: boolean;
@@ -243,6 +246,71 @@ const TRACKED_GUARD_BONES: ReadonlyArray<{ bone: VRMHumanBoneName; pad: number }
 ];
 
 const EDUCATOR_GUARD_BONES: ReadonlyArray<{bone: VRMHumanBoneName; pad: number}> = [...TRACKED_GUARD_BONES, {bone:"leftUpperArm",pad:.07}, {bone:"rightUpperArm",pad:.07}, {bone:"hips",pad:.07}];
+
+type LessonBasis = {anchor:LessonAnchor; crown:number};
+type LessonPlanSupport = {rig:HumanoidRigAdapter; plan:CaptionPlan; points:SupportPoint[]; samples:number; tracked:number};
+
+function lessonBasis(rig:HumanoidRigAdapter, env:SigningEnvelope):LessonBasis|null {
+  const head=rig.getBoneNode('head');
+  if(!head)return null;
+  rig.root.updateMatrixWorld(true);
+  const scale=env.halfWidth/.615;
+  let eyeY:number,source:LessonAnchor['source'];
+  const left=rig.getBoneNode('leftEye'),right=rig.getBoneNode('rightEye');
+  if(rig.mode==='builtin'){
+    // Exact built-in face geometry: rigBuilder eye group Y=.092, Z=.096.
+    eyeY=head.localToWorld(new THREE.Vector3(0,.092,.096)).y;source='builtin_eye_geometry';
+  }else if(left&&right){
+    eyeY=(left.getWorldPosition(new THREE.Vector3()).y+right.getWorldPosition(new THREE.Vector3()).y)/2;source='mapped_eye_bones';
+  }else{
+    eyeY=head.getWorldPosition(new THREE.Vector3()).y+env.crownOffset*.42;source='estimated_head_offset';
+  }
+  const anchor={x:env.center.x,eyeY,z:env.center.z,scale,source};
+  if(![anchor.x,anchor.eyeY,anchor.z,scale,env.crownOffset].every(Number.isFinite)||scale<.25||scale>4||env.crownOffset<=0)return null;
+  return {anchor,crown:env.crownOffset};
+}
+
+function lessonGuardSupport(rig:HumanoidRigAdapter,basis:LessonBasis):{points:SupportPoint[];tracked:number}|null {
+  const points:SupportPoint[]=[],scale=basis.anchor.scale,center=new THREE.Vector3();
+  for(const {bone,pad} of EDUCATOR_GUARD_BONES){
+    const node=rig.getBoneNode(bone);
+    // Absent mapped fingers/limbs cannot establish the complete guarded envelope.
+    if(!node)return null;
+    node.getWorldPosition(center);
+    if(![center.x,center.y,center.z].every(Number.isFinite))return null;
+    const r=pad*scale;
+    for(const x of [-r,r])for(const y of [-r,r])for(const z of [-r,r])points.push([center.x+x,center.y+y,center.z+z]);
+  }
+  const head=rig.getBoneNode('head');
+  if(!head)return null;
+  head.getWorldPosition(center);
+  const rotation=head.getWorldQuaternion(new THREE.Quaternion());
+  const radial=Math.max(.13*scale,basis.crown*.65),depth=Math.max(.15*scale,basis.crown*.68),edge=new THREE.Vector3();
+  // Approximate rotating head volume includes face, crown and chin, not just a crown point.
+  for(const x of [-radial,radial])for(const y of [-.065*scale,basis.crown+.035*scale])for(const z of [-depth,depth]){
+    edge.set(x,y,z).applyQuaternion(rotation).add(center);
+    if(![edge.x,edge.y,edge.z].every(Number.isFinite))return null;
+    points.push([edge.x,edge.y,edge.z]);
+  }
+  return {points,tracked:EDUCATOR_GUARD_BONES.length+1};
+}
+
+function sampleLessonPlan(rig:HumanoidRigAdapter,plan:CaptionPlan,basis:LessonBasis):LessonPlanSupport|null {
+  const indices=lessonSampleIndices(plan.frames.length);
+  if(!indices.length)return null;
+  const points:SupportPoint[]=[];
+  let tracked=0;
+  for(const idx of indices){
+    const frame=plan.frames[idx],cue=resolveCueSnapshot(plan,frame.t);
+    // Normalized guard joints only: no renderer, spring simulation, or full mesh advance during preflight.
+    applyPoseToRig(rig,frame.pose,{snap:true,smoothing:1,nmm:cue.nmm});
+    rig.root.updateMatrixWorld(true);
+    const support=lessonGuardSupport(rig,basis);
+    if(!support)return null;
+    points.push(...support.points);tracked=support.tracked;
+  }
+  return {rig,plan,points,samples:indices.length,tracked};
+}
 
 const _tmpHead = new THREE.Vector3();
 const _tmpChest = new THREE.Vector3();
@@ -549,6 +617,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       vrmFile,
       exportMode,
       presentation = "studio",
+      cameraProfile = "legacy",
       boxSize,
       showGloss,
       showNmm,
@@ -580,6 +649,15 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     const handClarityModeRef = useRef<boolean>(handClarityMode);
     const exportModeRef = useRef<boolean>(exportMode);
     const presentationRef = useRef(presentation);
+    const cameraProfileRef = useRef(cameraProfile);
+    const lessonRigRef=useRef<{rig:HumanoidRigAdapter;basis:LessonBasis|null}|null>(null);
+    const lessonAttemptRef=useRef<{rig:HumanoidRigAdapter;plan:CaptionPlan}|null>(null);
+    const lessonPlanRef=useRef<LessonPlanSupport|null>(null);
+    const lessonFitRef=useRef<{support:LessonPlanSupport;aspect:number;fit:LessonFit|null}|null>(null);
+    const lessonSizeRef=useRef({width:0,height:0});
+    const lessonMetricsRef=useRef<ISLExportState['framing']>(undefined);
+    const lessonErrorRef=useRef<string|null>(null);
+
     const lastTrailTimeRef = useRef<number>(0);
     const onTimeUpdateRef = useRef(onTimeUpdate);
     const onEndedRef = useRef(onEnded);
@@ -717,6 +795,12 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     const applyCameraFraming = useCallback(
       (camera: THREE.PerspectiveCamera, width: number, height: number, snapDistance = false) => {
         const env = envelopeRef.current;
+        if(cameraProfileRef.current==='lesson_eye_level'){
+          lessonSizeRef.current={width,height};
+          camera.aspect=width/Math.max(1,height);camera.fov=LESSON_FOV;
+          camera.updateProjectionMatrix();
+          return;
+        }
         const baseDist = computeBaseCameraDistance(camera, env, width, height, exportModeRef.current) * (presentationRef.current === "educator" ? 1.06 : 1);
         baseDistanceRef.current = baseDist;
         const nextDist = snapDistance ? baseDist : Math.max(baseDist, currentDistanceRef.current);
@@ -748,6 +832,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     handClarityModeRef.current = handClarityMode;
     exportModeRef.current = exportMode;
     presentationRef.current = presentation;
+    cameraProfileRef.current = cameraProfile;
     onTimeUpdateRef.current = onTimeUpdate;
     onEndedRef.current = onEnded;
     onAvatarInfoChangeRef.current = onAvatarInfoChange;
@@ -780,12 +865,54 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const { pose } = sampleFrame(activePlan.frames, timeSec);
         const cueSnap = resolveCueSnapshot(activePlan, timeSec);
 
+        let lessonSafe=true,lessonResampled=false;
+        const lesson=cameraProfileRef.current==='lesson_eye_level';
         if (rig) {
-          applyPoseToRig(rig, pose, { snap, smoothing: snap ? 1 : 0.42, nmm: cueSnap.nmm });
+          if(lesson&&camera){
+            try{
+              if(lessonRigRef.current?.rig!==rig){
+                lessonRigRef.current={rig,basis:lessonBasis(rig,envelopeRef.current)};
+                lessonAttemptRef.current=null;lessonPlanRef.current=null;lessonFitRef.current=null;
+              }
+              const basis=lessonRigRef.current.basis;
+              if(!basis)lessonSafe=false;
+              else if(lessonAttemptRef.current?.rig!==rig||lessonAttemptRef.current.plan!==activePlan){
+                lessonResampled=true;lessonAttemptRef.current={rig,plan:activePlan};
+                lessonPlanRef.current=sampleLessonPlan(rig,activePlan,basis);lessonFitRef.current=null;
+              }
+              if(!lessonPlanRef.current)lessonSafe=false;
+            }catch{lessonSafe=false;lessonResampled=true;lessonPlanRef.current=null;lessonFitRef.current=null;}
+          }
+          // Restore current pose by snapping once after off-screen preflight;
+          // never smooth from a future sampled pose.
+          const poseSnap=snap||lessonResampled;
+          applyPoseToRig(rig, pose, { snap:poseSnap, smoothing: poseSnap ? 1 : 0.42, nmm: cueSnap.nmm });
           rig.update(Math.max(0.001, Math.min(0.1, deltaSec)));
           rig.root.updateMatrixWorld(true);
 
-          if (camera) {
+          if(camera&&lesson){
+            const basis=lessonRigRef.current?.basis,support=lessonPlanRef.current,size=lessonSizeRef.current;
+            const aspect=size.width/Math.max(1,size.height);
+            if(lessonSafe&&basis&&support){
+              if(lessonFitRef.current?.support!==support||lessonFitRef.current.aspect!==aspect){
+                lessonFitRef.current={support,aspect,fit:fitLessonCamera(support.points,basis.anchor,aspect)};
+              }
+              const current=lessonGuardSupport(rig,basis),cached=lessonFitRef.current;
+              const next=cached?.fit&&current?expandLessonCamera(current.points,basis.anchor,cached.fit):null;
+              const metrics=next&&current?projectLessonSupport(current.points,basis.anchor,next):null;
+              if(next&&metrics?.safe&&current&&cached){
+                cached.fit=next;
+                camera.aspect=aspect;camera.fov=LESSON_FOV;
+                camera.position.set(basis.anchor.x,basis.anchor.eyeY,basis.anchor.z+next.distance);
+                camera.lookAt(basis.anchor.x,next.lookY,basis.anchor.z);
+                camera.updateProjectionMatrix();camera.updateMatrixWorld(true);
+                lessonMetricsRef.current={...metrics,tracked:current.tracked,profile:'lesson_eye_level',supportCount:current.points.length,
+                  preflightSamples:support.samples,anchorSource:basis.anchor.source,eyeY:basis.anchor.eyeY,cameraY:camera.position.y,
+                  lookY:next.lookY,distance:next.distance,aspect,width:size.width,height:size.height,fov:camera.fov};
+              }else lessonSafe=false;
+            }else lessonSafe=false;
+            if(!lessonSafe)lessonMetricsRef.current=undefined;
+          } else if (camera) {
             const env = envelopeRef.current;
             const requiredDist = computeRequiredGuardDistance(rig, camera, env);
             const curDist = currentDistanceRef.current;
@@ -813,11 +940,23 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         }
 
         let rendered = false;
-        if (renderer && scene && camera && rig) {
+        if(lesson&&!lessonSafe){
+          if(!lessonErrorRef.current){
+            lessonErrorRef.current='Educator framing unsafe: captions only.';
+            rigReadyRef.current=false;onReadyChangeRef.current?.(false,lessonErrorRef.current);
+          }
+          // No stale visible motion frame at an unsafe aspect/pose.
+          try{renderer?.clear();}catch{/* WebGL context error handled separately */}
+        } else if (renderer && scene && camera && rig) {
           try {
             if (renderer.getContext().isContextLost()) throw new Error('WebGL context lost.');
             renderer.render(scene, camera);
             rendered = true;
+            if(lesson&&lessonErrorRef.current){
+              lessonErrorRef.current=null;
+              rigReadyRef.current=selectionSettledRef.current&&!avatarErrorRef.current&&!webglErrorRef.current;
+              onReadyChangeRef.current?.(rigReadyRef.current,webglErrorRef.current);
+            }
           } catch (err) {
             const message = err instanceof Error ? err.message : 'WebGL render failed.';
             webglErrorRef.current = message; setWebglError(message);
@@ -844,7 +983,9 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       const rig = rigRef.current;
       const camera = cameraRef.current;
       let framing: ISLExportState['framing'];
-      if (presentationRef.current === "educator" && rig && camera) {
+      if(cameraProfileRef.current==='lesson_eye_level'){
+        framing=lessonMetricsRef.current;
+      }else if (presentationRef.current === "educator" && rig && camera) {
         let maxAbsNdc=0, tracked=0;
         for (const {bone} of EDUCATOR_GUARD_BONES) {
           const node=rig.getBoneNode(bone); if(!node)continue;
@@ -856,7 +997,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       }
       return {
         framing,
-        ready: rigReadyRef.current && !webglErrorRef.current && !avatarErrorRef.current,
+        ready: rigReadyRef.current && !webglErrorRef.current && !avatarErrorRef.current && !lessonErrorRef.current,
         timeSec: t,
         durationSec: p.duration_sec,
         fps: p.fps,
@@ -865,7 +1006,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         avatarMode: rig?.mode ?? 'builtin',
         avatarName: rig?.name ?? 'Studio Preview Signer (Built-in)',
         avatarError: avatarErrorRef.current,
-        renderError: webglErrorRef.current,
+        renderError: webglErrorRef.current ?? lessonErrorRef.current,
         sourceLanguage: p.source_language,
         planVersion: p.version,
         translationBackend: p.translation_backend,
@@ -893,6 +1034,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       if (!container || !canvas) return;
 
       rigReadyRef.current = false; selectionSettledRef.current = false; avatarErrorRef.current = null;
+      lessonRigRef.current=null;lessonAttemptRef.current=null;lessonPlanRef.current=null;lessonFitRef.current=null;lessonMetricsRef.current=undefined;lessonErrorRef.current=null;
       onReadyChangeRef.current?.(false);
       let renderer: THREE.WebGLRenderer;
       try {
@@ -1002,7 +1144,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         webglErrorRef.current = null; setWebglError(null);
         const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, false);
         rigReadyRef.current = rendered && selectionSettledRef.current && !avatarErrorRef.current;
-        onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current);
+        onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current ?? lessonErrorRef.current);
       };
       canvas.addEventListener('webglcontextlost', contextLost);
       canvas.addEventListener('webglcontextrestored', contextRestored);
@@ -1039,7 +1181,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       if (!renderer || !lights || !scene || !camera) return;
       applyLightingPreset(renderer, lights, handClarityMode);
       rigRef.current?.setHandClarity?.(handClarityMode);
-      renderer.render(scene, camera);
+      if(cameraProfileRef.current!=='lesson_eye_level'||!lessonErrorRef.current)renderer.render(scene, camera);
     }, [handClarityMode]);
 
     // Refresh portrait export headroom & framing if exportMode changes after mount.
@@ -1057,7 +1199,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const renderer = rendererRef.current;
         const scene = sceneRef.current;
         const camera = cameraRef.current;
-        if (renderer && scene && camera) {
+        if (renderer && scene && camera && (cameraProfileRef.current!=='lesson_eye_level'||!lessonErrorRef.current)) {
           renderer.render(scene, camera);
         }
       }
@@ -1083,7 +1225,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, true);
         selectionSettledRef.current = true;
         rigReadyRef.current = rendered && !info.error && !webglErrorRef.current;
-        onAvatarInfoChangeRef.current?.(info); onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current);
+        onAvatarInfoChangeRef.current?.(info); onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current ?? lessonErrorRef.current);
       };
       const applyBuiltInFallback = (errorMessage: string | null) => {
         const builtIn = rigRef.current?.mode === 'builtin' ? rigRef.current : createBuiltInSigner({educator: presentationRef.current === "educator"});
