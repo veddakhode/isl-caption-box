@@ -65,3 +65,7 @@ That test uses a synthetic extension-origin header, not an actual loaded extensi
 ## License
 
 MIT License — see the repository root [LICENSE](../../LICENSE).
+
+### Installed production-manifest synthetic gate
+
+`node extensions/chrome/tests/test_production_installed.mjs` loads the unchanged `extensions/chrome/manifest.json` in a disposable full Chromium MV3 profile, routes exact synthetic YouTube-like pages locally and uses a temporary test-only HTTP server bound to `127.0.0.1:8000` (fails if the port is occupied). This gate is separate from mock/VM checks and B0/B1 proof-only manifests. It does not install anything into a user's Chrome profile or visit real YouTube. The actual extension-owned popup document is opened as a tab to exercise its real preferences UI and storage; this is intentionally **not** a real toolbar action popup, and the tab must be rejected for worker popup-only health access. Tests verify source-only default, explicit device-local opt-in, authorized top-frame relay, no extra routes/credentials, bounded malformed/oversized/redirect responses, stale/cancellation and worker restart, separate tabs, no avatar or sign transport. Local full Chromium installation is required; an unavailable browser is a blocker, not a pass or a substitution by headless-shell/VM tests. The CI job independently runs this same installed gate. Successful execution would still not establish real YouTube compatibility, actual toolbar health, or validated ISL signing.
