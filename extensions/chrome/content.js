@@ -1,37 +1,21 @@
 /**
- * ISL Caption Box — Content Script (YouTube & HTML5 Video)
+ * ISL Caption Box — YouTube source-caption overlay (text-only)
  * MIT License — Copyright (c) 2026 isl-caption-box contributors
  *
- * Captures live/VOD captions from:
- *   1. YouTube player captions (.ytp-caption-segment via MutationObserver + SPA hooks)
- *   2. Generic HTML5 <video> <track> cuechange events
- *
- * Translates via optional local Pipeline API (POST /api/plan relayed through background.js)
- * with a graceful 2s timeout fallback to the built-in offline engine:
- *   - Unicode Indic script detector across 11+ Indic script blocks (22 scheduled languages + EN)
- *   - Rule-based English -> ISL [TIME]+[TOPIC]+S+O+V+[NEG/WH] reorderer + NMM tagger
- *
- * Security: renders all caption & gloss text exclusively via textContent (never innerHTML).
+ * Visible captions remain local unless the device-local translation opt-in
+ * is explicitly enabled. Legacy offline language/gloss helpers are not used
+ * for signing; the 3D iframe path is disabled pending an authoritative bridge.
  */
 
 (() => {
   'use strict';
 
-  if (window.__ISL_CAPTION_BOX_LOADED__) {
-    return;
-  }
-  window.__ISL_CAPTION_BOX_LOADED__ = true;
+  if (window.__ISL_CAPTION_BOX_TEXT_V1_LOADED__) return;
+  window.__ISL_CAPTION_BOX_TEXT_V1_LOADED__ = true;
 
-  const DEFAULT_SETTINGS = Object.freeze({
-    enabled: true,
-    useApi: true,
-    apiBase: 'http://127.0.0.1:8000',
-    studioUrl: 'http://127.0.0.1:5173/?export=1',
-    size: 'M',
-    showAvatarFrame: false,
-    showNmm: true,
-    position: null,
-  });
+  const PRIVACY = globalThis.ISL_EXTENSION_PRIVACY;
+  if (!PRIVACY || (location.origin !== 'https://www.youtube.com' && location.origin !== 'https://m.youtube.com') || window !== window.top) return; // fail closed
+  const DEFAULT_SETTINGS = Object.freeze({ ...PRIVACY.DISPLAY_DEFAULTS, ...PRIVACY.NETWORK_DEFAULTS });
 
   const NMM_LABELS = Object.freeze({
     neutral: 'Neutral',
@@ -653,96 +637,18 @@
   // ---------------------------------------------------------------------------
 
   class RollingCaptionDeduper {
-    constructor() {
-      this.reset();
-    }
-
-    reset() {
-      this.lastRaw = '';
-      this.lastTokens = [];
-      this.lastUpdateMs = 0;
-    }
-
-    static normalizeWord(w) {
-      return w.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
-    }
-
+    constructor() { this.reset(); }
+    reset() { this.lastRaw = ''; }
     static cleanText(text) {
-      return String(text || '')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      return String(text || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     }
-
     ingest(rawText) {
       const cleaned = RollingCaptionDeduper.cleanText(rawText);
-      if (!cleaned) return null;
-
-      const now = Date.now();
-      if (now - this.lastUpdateMs > 6000) {
-        this.lastRaw = '';
-        this.lastTokens = [];
-      }
-
-      if (cleaned === this.lastRaw) {
-        return null;
-      }
-
-      const rawWords = cleaned.split(' ').filter(Boolean);
-      const normWords = rawWords.map(RollingCaptionDeduper.normalizeWord);
-
-      // Ignore trivial shrink flicker when YouTube briefly drops trailing words.
-      if (
-        this.lastRaw &&
-        cleaned.length < this.lastRaw.length &&
-        this.lastRaw.toLowerCase().startsWith(cleaned.toLowerCase()) &&
-        now - this.lastUpdateMs < 1800
-      ) {
-        return null;
-      }
-
-      // Compute suffix-prefix overlap between previous snapshot and current snapshot.
-      let overlap = 0;
-      const maxOverlap = Math.min(this.lastTokens.length, normWords.length);
-      for (let len = maxOverlap; len >= 1; len -= 1) {
-        let match = true;
-        for (let i = 0; i < len; i += 1) {
-          if (this.lastTokens[this.lastTokens.length - len + i] !== normWords[i]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          overlap = len;
-          break;
-        }
-      }
-
-      const prevJoined = this.lastTokens.join(' ');
-      const nextJoined = normWords.join(' ');
-
+      if (!cleaned || cleaned === this.lastRaw) return null;
+      // Text-only display reflects the visible snapshot, including punctuation.
+      // Do not infer final utterances or clip rolling text to a word window.
       this.lastRaw = cleaned;
-      this.lastTokens = normWords;
-      this.lastUpdateMs = now;
-
-      // Exact same normalized words (punctuation tweak only) -> skip.
-      if (prevJoined && nextJoined === prevJoined) {
-        return null;
-      }
-
-      // If previous snapshot is a pure prefix, keep the growing utterance (bounded to 18 words).
-      const displayWords = rawWords.length > 18 ? rawWords.slice(-18) : rawWords;
-      const novelWords = overlap > 0 && overlap < rawWords.length ? rawWords.slice(overlap) : rawWords;
-
-      if (overlap === rawWords.length && rawWords.length > 0) {
-        return null;
-      }
-
-      return {
-        text: displayWords.join(' '),
-        novelText: novelWords.join(' '),
-        overlap,
-      };
+      return { text: cleaned };
     }
   }
 
@@ -756,13 +662,10 @@
     apiBackoffUntil: 0,
     requestId: 0,
     debounceTimer: null,
-    highlightTimer: null,
-    activeTokenIdx: 0,
+    activeApiRequestId: null,
     currentResult: null,
     lastSourceText: '',
     lastHref: location.href,
-    studioOnline: null, // null | true | false
-    studioCheckedUrl: '',
     attachedTracks: new WeakSet(),
     attachedVideos: new WeakSet(),
     observedPlayer: null,
@@ -791,10 +694,6 @@
     noticeBox: null,
     noticeText: null,
     noticeBtn: null,
-    avatarDrawer: null,
-    avatarIframe: null,
-    avatarOffline: null,
-    avatarOfflineMsg: null,
     miniPill: null,
     miniDot: null,
     resizeHandle: null,
@@ -820,7 +719,7 @@
         }
         chrome.runtime.sendMessage(message, (response) => {
           if (chrome.runtime.lastError) {
-            resolve({ ok: false, error: chrome.runtime.lastError.message || 'Runtime error' });
+            resolve({ ok: false, error: 'Extension message failed' });
             return;
           }
           resolve(response || { ok: false, error: 'Empty response' });
@@ -873,11 +772,11 @@
     const titleGroup = el('div', 'islcb-title-group');
     const dot = el('span', 'islcb-dot', { 'data-mode': 'fallback' });
     const brand = el('span', 'islcb-brand');
-    brand.textContent = 'ISL';
+    brand.textContent = 'ISL CC';
     const langBadge = el('span', 'islcb-badge', { 'data-tone': 'sky' });
-    langBadge.textContent = 'EN';
+    langBadge.textContent = 'CC';
     const backendBadge = el('span', 'islcb-badge', { 'data-tone': 'amber' });
-    backendBadge.textContent = 'offline_ext';
+    backendBadge.textContent = 'Text only';
     titleGroup.append(dot, brand, langBadge, backendBadge);
 
     const controls = el('div', 'islcb-controls');
@@ -905,16 +804,11 @@
 
     const avatarBtn = el('button', 'islcb-btn', {
       type: 'button',
-      'aria-pressed': String(Boolean(state.settings.showAvatarFrame)),
-      title: 'Toggle 3D Signer iframe drawer',
+      disabled: '',
+      'aria-pressed': 'false',
+      title: '3D preview disabled pending a secure authoritative capture bridge',
     });
-    avatarBtn.textContent = '3D';
-    avatarBtn.addEventListener('click', () => {
-      const next = !state.settings.showAvatarFrame;
-      saveSettings({ showAvatarFrame: next });
-      syncUiChrome();
-      if (next) void ensureStudioChecked(true);
-    });
+    avatarBtn.textContent = '3D off';
 
     const minBtn = el('button', 'islcb-btn', {
       type: 'button',
@@ -956,38 +850,15 @@
 
     body.append(glossRow, nmmRow, sourceLine, noticeBox);
 
-    // 3D Signer iframe drawer
-    const avatarDrawer = el('div', 'islcb-avatar-drawer');
-    avatarDrawer.hidden = true;
-    const avatarIframe = el('iframe', 'islcb-avatar-frame', {
-      title: 'ISL 3D Signer Studio',
-      loading: 'lazy',
-      referrerpolicy: 'no-referrer',
-    });
-    avatarIframe.hidden = true;
+    // No iframe is created: the former text-to-heuristic avatar path was
+    // not authoritative and could leak captions to a configurable origin.
 
-    const avatarOffline = el('div', 'islcb-avatar-offline');
-    const offlineTitle = document.createElement('strong');
-    offlineTitle.textContent = 'Local 3D Studio Offline';
-    const offlineMsg = document.createElement('span');
-    offlineMsg.textContent = 'Start the studio app to enable the live 3D signer drawer:';
-    const offlineCmd = document.createElement('code');
-    offlineCmd.textContent = 'cd apps/web && npm run dev';
-    const offlineRetry = el('button', 'islcb-notice-btn', { type: 'button' });
-    offlineRetry.textContent = 'Check Again';
-    offlineRetry.addEventListener('click', () => {
-      void ensureStudioChecked(true);
-    });
-    avatarOffline.append(offlineTitle, offlineMsg, offlineCmd, offlineRetry);
-    avatarDrawer.append(avatarIframe, avatarOffline);
-
-    // Resize handle
     const resizeHandle = el('div', 'islcb-resize-handle', {
       role: 'separator',
       'aria-label': 'Resize ISL Caption Box',
     });
 
-    root.append(miniPill, header, body, avatarDrawer, resizeHandle);
+    root.append(miniPill, header, body, resizeHandle);
 
     ui.root = root;
     ui.header = header;
@@ -1004,10 +875,6 @@
     ui.noticeBox = noticeBox;
     ui.noticeText = noticeText;
     ui.noticeBtn = noticeBtn;
-    ui.avatarDrawer = avatarDrawer;
-    ui.avatarIframe = avatarIframe;
-    ui.avatarOffline = avatarOffline;
-    ui.avatarOfflineMsg = offlineMsg;
     ui.miniPill = miniPill;
     ui.miniDot = miniDot;
     ui.resizeHandle = resizeHandle;
@@ -1209,237 +1076,146 @@
       btn.setAttribute('aria-pressed', btn.dataset.size === (state.settings.size || 'M') ? 'true' : 'false');
     }
 
-    const showAvatar = Boolean(state.settings.showAvatarFrame) && !state.minimized;
-    ui.avatarBtn.setAttribute('aria-pressed', String(Boolean(state.settings.showAvatarFrame)));
-    ui.avatarDrawer.hidden = !showAvatar;
-    if (showAvatar) {
-      void ensureStudioChecked(false);
-    }
-
-    ui.nmmRow.hidden = !state.settings.showNmm || ui.nmmRow.childElementCount === 0;
+    ui.avatarBtn.setAttribute('aria-pressed', 'false');
+    ui.nmmRow.hidden = true;
     applyPosition();
     clampPosition();
   }
 
-  async function ensureStudioChecked(force) {
-    const url = String(state.settings.studioUrl || DEFAULT_SETTINGS.studioUrl).trim();
-    if (!force && state.studioCheckedUrl === url && state.studioOnline !== null) {
-      updateStudioDrawer();
-      return;
-    }
-    state.studioCheckedUrl = url;
-    const res = await safeRuntimeSendMessage({ action: 'ISL_STUDIO_HEALTH', studioUrl: url });
-    state.studioOnline = Boolean(res && res.ok);
-    updateStudioDrawer(res && res.error);
-  }
-
-  function updateStudioDrawer(errMsg) {
-    if (!ui.avatarDrawer) return;
-    const url = String(state.settings.studioUrl || DEFAULT_SETTINGS.studioUrl).trim();
-    if (state.studioOnline) {
-      ui.avatarOffline.hidden = true;
-      ui.avatarIframe.hidden = false;
-      if (ui.avatarIframe.src !== url) {
-        ui.avatarIframe.src = url;
-      }
-      if (state.currentResult) {
-        postCaptionToStudio(state.currentResult);
-      }
-    } else {
-      ui.avatarIframe.hidden = true;
-      ui.avatarOffline.hidden = false;
-      ui.avatarOfflineMsg.textContent = errMsg
-        ? `${errMsg} (${url}). Start the local studio:`
-        : `Start the local 3D studio (${url}):`;
+  function cancelPendingCaption() {
+    if (state.debounceTimer !== null) clearTimeout(state.debounceTimer);
+    state.debounceTimer = null;
+    state.requestId += 1;
+    if (state.activeApiRequestId !== null) {
+      const requestId = state.activeApiRequestId;
+      state.activeApiRequestId = null;
+      void safeRuntimeSendMessage({ action: 'ISL_CANCEL', request_id: requestId });
     }
   }
 
-  function postCaptionToStudio(result) {
-    if (!state.settings.showAvatarFrame || !state.studioOnline || !ui.avatarIframe?.contentWindow) {
-      return;
-    }
-    try {
-      const targetOrigin = new URL(state.settings.studioUrl || DEFAULT_SETTINGS.studioUrl).origin;
-      ui.avatarIframe.contentWindow.postMessage(
-        {
-          type: 'ISL_CAPTION_UPDATE',
-          source: 'isl-caption-box-extension',
-          version: '1.0.0',
-          payload: {
-            text: state.lastSourceText,
-            englishText: result.englishText,
-            sourceLanguage: result.sourceLanguage,
-            translationBackend: result.translationBackend,
-            glossTokens: result.glossTokens,
-            nmmMarkers: result.nmmMarkers,
-            timestamp: Date.now(),
-          },
-        },
-        targetOrigin,
-      );
-    } catch {
-      // Ignore invalid studio URL or detached frame.
-    }
+  function clearCaptionState() {
+    const hadCaption = Boolean(state.lastSourceText || state.currentResult || state.debounceTimer !== null);
+    cancelPendingCaption();
+    deduper.reset();
+    state.lastSourceText = '';
+    state.currentResult = null;
+    if (!hadCaption || !ui.root) return;
+    const empty = el('span', 'islcb-empty');
+    empty.textContent = 'Waiting for visible video captions (turn on CC in player).';
+    ui.glossRow.replaceChildren(empty);
+    ui.nmmRow.replaceChildren();
+    ui.nmmRow.hidden = true;
+    ui.sourceLine.textContent = '';
+    ui.sourceLine.hidden = true;
+    ui.noticeText.textContent = '';
+    ui.noticeBox.hidden = true;
+    ui.backendBadge.textContent = 'Text only';
+    ui.backendBadge.setAttribute('data-tone', 'amber');
+    ui.langBadge.textContent = 'CC';
+    ui.dot.setAttribute('data-mode', 'fallback');
+    ui.miniDot.setAttribute('data-mode', 'fallback');
   }
 
-  function stopHighlightTimer() {
-    if (state.highlightTimer) {
-      clearInterval(state.highlightTimer);
-      state.highlightTimer = null;
-    }
+  function captionOnly(text) {
+    return {
+      sourceText: text,
+      englishText: '',
+      sourceLanguage: detectLanguageOffline(text).code,
+      translationBackend: 'captions_only',
+      warning: '',
+    };
   }
 
-  function renderResult(result, sourceText, noticeOverride) {
-    if (!ui.root) return;
+  function renderResult(result, sourceText, noticeOverride = '') {
+    if (!ui.root || !state.settings.enabled || sourceText !== state.lastSourceText) return;
     state.currentResult = result;
-    state.activeTokenIdx = 0;
-    stopHighlightTimer();
-
-    const backend = result.translationBackend || 'offline_ext';
-    const isLiveApi = backend === 'indictrans2' || backend === 'identity_en';
-    const dotMode = isLiveApi ? 'api' : 'fallback';
+    const backend = result.translationBackend || 'captions_only';
+    const available = Boolean(result.englishText && result.englishText !== sourceText);
+    const isNeural = backend === 'indictrans2';
+    const dotMode = available && isNeural ? 'api' : 'fallback';
     ui.dot.setAttribute('data-mode', dotMode);
     ui.miniDot.setAttribute('data-mode', dotMode);
+    ui.backendBadge.textContent = available ? (isNeural ? 'Local English' : 'English preview') : 'Text only';
+    ui.backendBadge.setAttribute('data-tone', available && isNeural ? 'teal' : 'amber');
+    ui.langBadge.textContent = String(result.sourceLanguage || 'CC');
 
-    ui.backendBadge.textContent = backend;
-    ui.backendBadge.setAttribute('data-tone', backend === 'indictrans2' ? 'teal' : backend === 'identity_en' ? 'sky' : 'amber');
-    ui.langBadge.textContent = String(result.sourceLanguageLabel || result.sourceLanguage || 'EN');
+    const caption = el('div', 'islcb-caption-text');
+    caption.textContent = sourceText;
+    ui.glossRow.replaceChildren(caption);
+    ui.nmmRow.replaceChildren();
+    ui.nmmRow.hidden = true;
 
-    // Gloss pills
-    const tokens = Array.isArray(result.glossTokens) ? result.glossTokens : [];
-    const pillNodes = [];
-    if (tokens.length === 0) {
-      const empty = el('span', 'islcb-empty');
-      empty.textContent = 'No sign tokens detected.';
-      ui.glossRow.replaceChildren(empty);
-    } else {
-      tokens.forEach((tok, idx) => {
-        const pill = el('span', 'islcb-pill', {
-          'data-token-type': tok.token_type || 'sign',
-          'data-active': idx === 0 ? 'true' : 'false',
-          title: tok.source_word ? `Source: ${tok.source_word} (${tok.pose_source || 'baseline'})` : tok.token_type || 'sign',
-        });
-        pill.textContent = String(tok.gloss || '').trim();
-        pillNodes.push(pill);
-      });
-      ui.glossRow.replaceChildren(...pillNodes);
-
-      if (pillNodes.length > 1) {
-        state.highlightTimer = setInterval(() => {
-          state.activeTokenIdx = (state.activeTokenIdx + 1) % pillNodes.length;
-          pillNodes.forEach((p, i) => {
-            p.setAttribute('data-active', i === state.activeTokenIdx ? 'true' : 'false');
-          });
-        }, 520);
-      }
-    }
-
-    // NMM badges
-    const nmmList = Array.isArray(result.nmmMarkers) ? result.nmmMarkers.filter((m) => m && m !== 'neutral') : [];
-    if (state.settings.showNmm && nmmList.length > 0) {
-      const badges = nmmList.map((tag) => {
-        const badge = el('span', 'islcb-nmm', { 'data-nmm': tag });
-        badge.textContent = NMM_LABELS[tag] || tag;
-        return badge;
-      });
-      ui.nmmRow.replaceChildren(...badges);
-      ui.nmmRow.hidden = false;
-    } else {
-      ui.nmmRow.replaceChildren();
-      ui.nmmRow.hidden = true;
-    }
-
-    // Source line
-    if (sourceText) {
-      ui.sourceLine.textContent =
-        result.englishText && result.englishText !== sourceText
-          ? `${sourceText} → ${result.englishText}`
-          : sourceText;
+    // Never replace the original caption with guessed English or sign chips.
+    // Even a successful language model output is a text translation, not ISL.
+    if (available) {
+      ui.sourceLine.textContent = `${isNeural ? 'English translation' : 'English preview (unvalidated)'}: ${result.englishText}`;
       ui.sourceLine.hidden = false;
     } else {
+      ui.sourceLine.textContent = '';
       ui.sourceLine.hidden = true;
     }
+    const notices = ['Text captions only. 3D sign preview is disabled until the secure capture bridge is ready.'];
+    if (noticeOverride) notices.push(noticeOverride);
+    if (result.warning) notices.push(result.warning);
+    ui.noticeText.textContent = notices.join(' ');
+    ui.noticeBtn.hidden = !state.settings.apiOptInV1 || !noticeOverride;
+    ui.noticeBox.hidden = false;
+  }
 
-    // Honest fallback / warning notice (amber)
-    const noticeMsg = noticeOverride || (Array.isArray(result.warnings) && result.warnings[0]) || '';
-    if (noticeMsg) {
-      ui.noticeText.textContent = noticeMsg;
-      ui.noticeBtn.hidden = !state.settings.useApi;
-      ui.noticeBox.hidden = false;
-    } else {
-      ui.noticeBox.hidden = true;
-    }
-
-    postCaptionToStudio(result);
+  function playbackPaused() {
+    const video = getYouTubePlayerContainer()?.querySelector('video');
+    return Boolean(video && (video.paused || video.seeking || video.ended));
   }
 
   async function processCaptionText(text, forceApi = false) {
     const cleaned = String(text || '').trim();
-    if (!cleaned) return;
-
-    state.lastSourceText = cleaned;
-    const detected = detectLanguageOffline(cleaned);
-    const offlineResult = glossOffline(cleaned, detected);
-    const myRequestId = (state.requestId += 1);
-
-    const apiEnabled = Boolean(state.settings.useApi);
-    const inBackoff = !forceApi && Date.now() < state.apiBackoffUntil;
-
-    if (!apiEnabled) {
-      renderResult(offlineResult, cleaned, '');
+    if (!cleaned || cleaned !== state.lastSourceText || !state.settings.enabled) return;
+    cancelPendingCaption();
+    const myRequestId = state.requestId;
+    const offlineResult = captionOnly(cleaned);
+    if (!state.settings.apiOptInV1 || playbackPaused()) {
+      renderResult(offlineResult, cleaned);
       return;
     }
-
-    if (inBackoff) {
-      renderResult(
-        offlineResult,
-        cleaned,
-        offlineResult.warnings[0] || 'Pipeline API offline — using built-in offline engine.',
-      );
+    if (cleaned.length > PRIVACY.MAX_CAPTION_CHARS) {
+      renderResult(offlineResult, cleaned, 'Caption is too long for local translation; not sent.');
       return;
     }
-
-    // Show immediate offline preview while waiting (up to 2s) for the live Pipeline API.
-    renderResult(offlineResult, cleaned, offlineResult.warnings[0] || '');
-
-    const res = await safeRuntimeSendMessage({
-      action: 'ISL_TRANSLATE',
-      text: cleaned,
-      sourceLang: detected.code,
-      apiBase: state.settings.apiBase,
-    });
-
-    if (myRequestId !== state.requestId) {
+    if (!forceApi && Date.now() < state.apiBackoffUntil) {
+      renderResult(offlineResult, cleaned, 'Local translation temporarily unavailable.');
       return;
     }
-
-    if (res && res.ok && res.result) {
+    renderResult(offlineResult, cleaned);
+    state.activeApiRequestId = myRequestId;
+    const res = await safeRuntimeSendMessage({ action: 'ISL_TRANSLATE', text: cleaned, request_id: myRequestId });
+    if (myRequestId !== state.requestId || !state.settings.enabled ||
+        !state.settings.apiOptInV1 || cleaned !== state.lastSourceText || playbackPaused()) return;
+    state.activeApiRequestId = null;
+    if (res?.ok && res.result?.sourceText === cleaned) {
       state.apiBackoffUntil = 0;
-      const notice =
-        res.result.translationBackend === 'heuristic_fallback'
-          ? 'API heuristic fallback (install .[indic] for neural IndicTrans2).'
-          : '';
-      renderResult(res.result, cleaned, notice);
+      renderResult(res.result, cleaned);
     } else {
       state.apiBackoffUntil = Date.now() + 8000;
-      const errLabel = (res && res.error) || 'API unreachable';
-      const fallbackMsg = detected.isIndic
-        ? `${errLabel} — detected ${detected.label}; start local API for full translation.`
-        : `${errLabel} — using built-in offline ISL engine.`;
-      renderResult(offlineResult, cleaned, fallbackMsg);
+      renderResult(offlineResult, cleaned, 'Local translation unavailable; source caption retained.');
     }
   }
 
   function queueCaptionSnapshot(rawText) {
-    if (!state.settings.enabled) return;
-    const update = deduper.ingest(rawText);
+    if (!shouldShowOverlay()) return;
+    const cleaned = RollingCaptionDeduper.cleanText(rawText);
+    if (!cleaned) { clearCaptionState(); return; }
+    const update = deduper.ingest(cleaned);
     if (!update) return;
-
-    if (state.debounceTimer) {
-      clearTimeout(state.debounceTimer);
-    }
+    cancelPendingCaption();
+    state.lastSourceText = update.text;
+    renderResult(captionOnly(update.text), update.text);
+    if (!state.settings.apiOptInV1 || playbackPaused()) return;
+    const id = state.requestId;
     state.debounceTimer = setTimeout(() => {
-      void processCaptionText(update.text);
+      state.debounceTimer = null;
+      if (id === state.requestId && state.settings.enabled && state.settings.apiOptInV1) {
+        void processCaptionText(update.text);
+      }
     }, 140);
   }
 
@@ -1448,10 +1224,15 @@
   // ---------------------------------------------------------------------------
 
   function readYouTubeCaptionSnapshot() {
-    const segments = document.querySelectorAll('.ytp-caption-window-container .ytp-caption-segment');
+    const player = getYouTubePlayerContainer();
+    const segments = player?.querySelectorAll('.ytp-caption-window-container .ytp-caption-segment');
     if (!segments || segments.length === 0) return '';
     const parts = [];
     for (const seg of segments) {
+      const style = getComputedStyle(seg);
+      if (seg.closest('[hidden], [aria-hidden="true"]') || !seg.getClientRects().length ||
+          style.visibility === 'hidden' || style.display === 'none' ||
+          (typeof seg.checkVisibility === 'function' && !seg.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))) continue;
       const t = (seg.textContent || '').replace(/\s+/g, ' ').trim();
       if (t) parts.push(t);
     }
@@ -1472,22 +1253,29 @@
     state.captionObserver = new MutationObserver(() => {
       if (!state.settings.enabled) return;
       const snap = readYouTubeCaptionSnapshot();
-      if (snap) {
-        queueCaptionSnapshot(snap);
-      }
+      queueCaptionSnapshot(snap);
     });
     state.captionObserver.observe(container, {
       childList: true,
       subtree: true,
       characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
     });
   }
 
-  function bindTrack(track) {
+  function bindTrack(track, video) {
     if (!track || state.attachedTracks.has(track)) return;
     state.attachedTracks.add(track);
     track.addEventListener('cuechange', () => {
-      if (!state.settings.enabled || !track.activeCues || track.activeCues.length === 0) return;
+      // Only the main YouTube player may contribute visible text tracks;
+      // thumbnail/advertisement/hidden tracks are not an implicit data source.
+      if (!state.settings.enabled || track.mode !== 'showing' ||
+          video !== getYouTubePlayerContainer()?.querySelector('video')) return;
+      if (!track.activeCues || track.activeCues.length === 0) {
+        if (!readYouTubeCaptionSnapshot()) clearCaptionState();
+        return;
+      }
       const lines = [];
       for (let i = 0; i < track.activeCues.length; i += 1) {
         const cue = track.activeCues[i];
@@ -1504,17 +1292,25 @@
     if (!video || state.attachedVideos.has(video)) return;
     state.attachedVideos.add(video);
 
-    video.addEventListener('seeked', () => {
-      deduper.reset();
+    video.addEventListener('seeking', clearCaptionState);
+    video.addEventListener('seeked', clearCaptionState);
+    video.addEventListener('pause', () => {
+      cancelPendingCaption();
+      if (state.lastSourceText) renderResult(captionOnly(state.lastSourceText), state.lastSourceText);
     });
+    video.addEventListener('play', () => {
+      clearCaptionState();
+      queueCaptionSnapshot(readYouTubeCaptionSnapshot());
+    });
+    video.addEventListener('ended', clearCaptionState);
 
     const tracks = video.textTracks;
     if (tracks) {
       for (let i = 0; i < tracks.length; i += 1) {
-        bindTrack(tracks[i]);
+        bindTrack(tracks[i], video);
       }
       tracks.addEventListener('addtrack', (event) => {
-        if (event && event.track) bindTrack(event.track);
+        if (event && event.track) bindTrack(event.track, video);
       });
     }
   }
@@ -1529,22 +1325,9 @@
   function handleNavigationChange() {
     if (location.href !== state.lastHref) {
       state.lastHref = location.href;
-      deduper.reset();
-      state.lastSourceText = '';
-      state.requestId += 1;
-      stopHighlightTimer();
+      clearCaptionState();
+      state.captionObserver?.disconnect();
       state.observedPlayer = null;
-      if (ui.glossRow) {
-        const empty = el('span', 'islcb-empty');
-        empty.textContent = 'Waiting for video captions… (turn on CC in player)';
-        ui.glossRow.replaceChildren(empty);
-      }
-      if (ui.nmmRow) {
-        ui.nmmRow.replaceChildren();
-        ui.nmmRow.hidden = true;
-      }
-      if (ui.sourceLine) ui.sourceLine.hidden = true;
-      if (ui.noticeBox) ui.noticeBox.hidden = true;
     }
     mountOverlay();
     syncUiChrome();
@@ -1580,9 +1363,12 @@
         syncUiChrome();
       }
       scanVideos();
-      if (!state.observedPlayer || state.observedPlayer === document.body) {
-        attachYouTubeCaptionObserver();
+      if (state.observedPlayer && !state.observedPlayer.isConnected) {
+        clearCaptionState();
+        state.captionObserver?.disconnect();
+        state.observedPlayer = null;
       }
+      if (!state.observedPlayer || state.observedPlayer === document.body) attachYouTubeCaptionObserver();
     });
     if (document.body) {
       state.domObserver.observe(document.body, { childList: true, subtree: true });
@@ -1593,56 +1379,63 @@
     try {
       if (!chrome?.storage?.onChanged) return;
       chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local') {
+          const raw = {
+            apiBase: changes.apiBase ? changes.apiBase.newValue : state.settings.apiBase,
+            apiOptInV1: changes.apiOptInV1 ? changes.apiOptInV1.newValue : state.settings.apiOptInV1,
+          };
+          const next = PRIVACY.networkSettings(raw);
+          if (next.apiBase !== state.settings.apiBase || next.apiOptInV1 !== state.settings.apiOptInV1) {
+            clearCaptionState();
+            state.settings = { ...state.settings, ...next };
+            state.apiBackoffUntil = 0;
+            if (state.settings.enabled) queueCaptionSnapshot(readYouTubeCaptionSnapshot());
+          }
+          return;
+        }
         if (areaName !== 'sync') return;
-        let resetBackoff = false;
-        let recheckStudio = false;
+        let enabledChanged = false;
         for (const [key, { newValue }] of Object.entries(changes)) {
-          if (Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key)) {
-            state.settings[key] = typeof newValue === 'undefined' ? DEFAULT_SETTINGS[key] : newValue;
-            if (key === 'useApi' || key === 'apiBase') resetBackoff = true;
-            if (key === 'studioUrl') recheckStudio = true;
-            if (key === 'size') {
-              state.customWidth = null;
-              state.customHeight = null;
-              if (ui.root) {
-                ui.root.style.width = '';
-                ui.root.style.height = '';
-              }
-            }
+          if (!Object.prototype.hasOwnProperty.call(PRIVACY.DISPLAY_DEFAULTS, key)) continue;
+          const value = typeof newValue === 'undefined' ? PRIVACY.DISPLAY_DEFAULTS[key] : newValue;
+          if (key === 'enabled' && value !== state.settings.enabled) enabledChanged = true;
+          state.settings[key] = value;
+          if (key === 'size') {
+            state.customWidth = null;
+            state.customHeight = null;
+            if (ui.root) { ui.root.style.width = ''; ui.root.style.height = ''; }
           }
         }
-        if (resetBackoff) {
-          state.apiBackoffUntil = 0;
-          if (state.lastSourceText) void processCaptionText(state.lastSourceText, true);
-        }
-        if (recheckStudio) {
-          state.studioOnline = null;
-          state.studioCheckedUrl = '';
-          if (state.settings.showAvatarFrame) void ensureStudioChecked(true);
+        if (enabledChanged) {
+          clearCaptionState();
+          if (state.settings.enabled) queueCaptionSnapshot(readYouTubeCaptionSnapshot());
         }
         syncUiChrome();
       });
-    } catch {
-      // Ignore context errors.
-    }
+    } catch { /* ignore invalidated extension context */ }
   }
 
   async function init() {
     try {
       if (chrome?.storage?.sync?.get) {
-        const stored = await chrome.storage.sync.get(Object.keys(DEFAULT_SETTINGS));
-        state.settings = { ...DEFAULT_SETTINGS, ...stored };
+        const display = await chrome.storage.sync.get(Object.keys(PRIVACY.DISPLAY_DEFAULTS));
+        const network = await chrome.storage.local.get(Object.keys(PRIVACY.NETWORK_DEFAULTS));
+        state.settings = { ...DEFAULT_SETTINGS, ...display, ...PRIVACY.networkSettings(network) };
       }
     } catch {
       state.settings = { ...DEFAULT_SETTINGS };
     }
 
+    // Remove a stale legacy overlay (including its iframe) after an unpacked
+    // extension reload; a full page reload remains recommended on upgrade.
+    document.querySelectorAll('.islcb-root').forEach(node=>node.remove());
     buildOverlay();
     attachGlobalObservers();
     watchStorageChanges();
     attachYouTubeCaptionObserver();
     scanVideos();
     syncUiChrome();
+    queueCaptionSnapshot(readYouTubeCaptionSnapshot());
   }
 
   void init();

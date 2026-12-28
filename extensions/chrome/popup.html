@@ -32,39 +32,14 @@
           </div>
         </div>
 
-        <div class="row">
-          <span class="label">NMM Badges</span>
-          <label class="switch switch-sm">
-            <input id="toggleNmm" type="checkbox" />
-            <span class="slider"></span>
-          </label>
-        </div>
-
-        <div class="row">
-          <span class="label">3D Avatar Drawer</span>
-          <label class="switch switch-sm">
-            <input id="toggleAvatar" type="checkbox" />
-            <span class="slider"></span>
-          </label>
-        </div>
-
-        <div class="field">
-          <label class="field-label" for="studioUrl">Local 3D Studio URL</label>
-          <input
-            id="studioUrl"
-            class="input"
-            type="url"
-            spellcheck="false"
-            placeholder="http://127.0.0.1:5173/?export=1"
-          />
-        </div>
+        <p class="hint">Text captions only. The 3D ISL preview is disabled until an authoritative capture bridge is verified.</p>
       </section>
 
       <section class="card" aria-label="Pipeline API">
         <div class="row">
           <div>
-            <span class="label">Live Pipeline API</span>
-            <p class="hint">22 Indic languages &middot; 2s timeout fallback</p>
+            <span class="label">Send visible captions to local API</span>
+            <p class="hint">Optional English text translation. Off by default. Saved only on this device.</p>
           </div>
           <label class="switch switch-sm">
             <input id="toggleApi" type="checkbox" />
@@ -104,15 +79,15 @@
           <li>Enable <strong>Developer mode</strong> (top right).</li>
           <li>Click <strong>Load unpacked</strong> and select <code>extensions/chrome</code>.</li>
           <li>Optional full API: run <code>isl-caption serve --port 8000</code>.</li>
-          <li>Optional 3D drawer: run <code>npm run dev</code> in <code>apps/web</code>.</li>
+          <li>Enable local translation explicitly only if you want the current YouTube caption sent to the loopback API.</li>
         </ol>
         <p class="docs-note">
-          Offline mode runs locally on YouTube &amp; HTML5 captions with English ISL reordering and
-          11-script Indic detection.
+          Source captions remain visible without network access. This extension runs only on YouTube; English text previews are not validated sign language.
         </p>
       </section>
     </main>
 
+    <script src="privacy.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

@@ -549,3 +549,14 @@
     transition: none !important;
   }
 }
+
+/* Source captions are primary, not animated or inferred sign tokens. */
+.islcb-caption-text {
+  width: 100%;
+  font-size: 1.08em;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.islcb-btn:disabled { opacity: .68; cursor: not-allowed; }

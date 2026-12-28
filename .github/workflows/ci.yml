@@ -147,6 +147,8 @@ jobs:
           node tests/test_live_stream_client.mjs
           node --experimental-strip-types tests/test_integrated_stream_plan.mjs
           ISL_TEST_API_URL=http://127.0.0.1:8000 ISL_TEST_WEB_PORT=5173 node tests/test_live_avatar_queue_browser.mjs
+          # Synthetic routed YouTube DOM and mocked Chrome messaging; no external site or new browser permissions.
+          node ../../extensions/chrome/tests/test_content_browser.mjs
       - name: Show logs and remove ephemeral staging
         if: always()
         run: |
@@ -186,10 +188,11 @@ jobs:
               node -e "JSON.parse(require('node:fs').readFileSync('extensions/chrome/manifest.json','utf8'))"
             fi
             shopt -s nullglob
-            ext_files=(extensions/chrome/*.js extensions/chrome/*.mjs)
+            ext_files=(extensions/chrome/*.js extensions/chrome/*.mjs extensions/chrome/tests/*.mjs)
             for f in "${ext_files[@]}"; do
               node --check "$f"
             done
+            node extensions/chrome/tests/test_privacy.mjs
           else
             echo "SKIP: extensions/chrome/ not present"
           fi
