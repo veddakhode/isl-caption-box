@@ -11,9 +11,9 @@ export function LearnISLPage() {
   return (
     <div className="learn-shell" data-testid="learn-page">
       <header className="learn-header">
-        <a className="learn-brand" href="/" aria-label="ISL Caption Box Studio">
+        <a className="learn-brand" href="/" aria-label="SignSaath Studio">
           <span className="learn-brand-mark" aria-hidden="true"><BookOpen size={21} /></span>
-          <span>ISL Caption Box</span>
+          <span>SignSaath</span>
         </a>
         <nav aria-label="Product navigation" className="learn-nav">
           <span aria-current="page">Learn ISL</span>
@@ -55,7 +55,7 @@ export function LearnISLPage() {
           </div>
         </section>
         <footer className="learn-footer">
-          <a href="/"><ArrowLeft size={16} aria-hidden="true" /> Return to the experimental Caption Box Studio</a>
+          <a href="/"><ArrowLeft size={16} aria-hidden="true" /> Return to the experimental SignSaath Studio</a>
         </footer>
       </main>
     </div>

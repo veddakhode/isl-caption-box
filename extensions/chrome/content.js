@@ -746,7 +746,7 @@
 
     const root = el('aside', 'islcb-root', {
       role: 'region',
-      'aria-label': 'Indian Sign Language Caption Box',
+      'aria-label': 'SignSaath text captions',
       'data-size': state.settings.size || 'M',
       'data-minimized': 'false',
       'data-hidden': 'true',
@@ -755,12 +755,12 @@
     // Minimized pill
     const miniPill = el('button', 'islcb-mini-pill', {
       type: 'button',
-      'aria-label': 'Restore ISL Caption Box',
+      'aria-label': 'Restore SignSaath captions',
       hidden: '',
     });
     const miniDot = el('span', 'islcb-dot', { 'data-mode': 'fallback' });
     const miniText = document.createElement('span');
-    miniText.textContent = 'ISL';
+    miniText.textContent = 'SignSaath';
     miniPill.append(miniDot, miniText);
     miniPill.addEventListener('click', () => {
       state.minimized = false;
@@ -772,7 +772,7 @@
     const titleGroup = el('div', 'islcb-title-group');
     const dot = el('span', 'islcb-dot', { 'data-mode': 'fallback' });
     const brand = el('span', 'islcb-brand');
-    brand.textContent = 'ISL CC';
+    brand.textContent = 'SignSaath';
     const langBadge = el('span', 'islcb-badge', { 'data-tone': 'sky' });
     langBadge.textContent = 'CC';
     const backendBadge = el('span', 'islcb-badge', { 'data-tone': 'amber' });
@@ -812,7 +812,7 @@
 
     const minBtn = el('button', 'islcb-btn', {
       type: 'button',
-      'aria-label': 'Minimize ISL Caption Box',
+      'aria-label': 'Minimize SignSaath captions',
       title: 'Minimize',
     });
     minBtn.textContent = '−';
@@ -855,7 +855,7 @@
 
     const resizeHandle = el('div', 'islcb-resize-handle', {
       role: 'separator',
-      'aria-label': 'Resize ISL Caption Box',
+      'aria-label': 'Resize SignSaath captions',
     });
 
     root.append(miniPill, header, body, resizeHandle);

@@ -1448,7 +1448,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           )}
 
           {presentation !== "educator" && <p className="isl-subtitle-text" lang={plan.source_language.slice(0, 2)}>
-            {overlay.cue ? overlay.cue.source_text : 'Ready — press Play to preview ISL caption box'}
+            {overlay.cue ? overlay.cue.source_text : 'Ready — press Play to preview ISL captions'}
           </p>}
 
           {presentation !== 'educator' && overlay.cue?.english_text && plan.source_language !== 'eng_Latn' && (

@@ -16,7 +16,7 @@ try{
     await page.route('**/*',route=>new URL(route.request().url()).origin===new URL(base).origin?route.continue():route.abort());
     await page.goto(base+route,{waitUntil:'load'});
     await page.getByTestId('learn-empty').waitFor();
-    assert.equal(await page.title(),'Learn ISL | ISL Caption Box');
+    assert.equal(await page.title(),'Learn ISL | SignSaath');
     assert.equal(await page.getByRole('heading',{name:'Learn Indian Sign Language.'}).count(),1);
     assert.equal(await page.getByRole('heading',{name:'Reviewed lessons are being prepared.'}).count(),1);
     assert.equal(await page.locator('canvas,video,audio,iframe,input[type=file]').count(),0);

@@ -10,7 +10,7 @@ if (!rootEl) {
 }
 
 const learnRoute = isLearnRoute(window.location.pathname);
-if (learnRoute) document.title = 'Learn ISL | ISL Caption Box';
+if (learnRoute) document.title = 'Learn ISL | SignSaath';
 
 createRoot(rootEl).render(
   <StrictMode>

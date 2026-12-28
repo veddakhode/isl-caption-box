@@ -123,7 +123,7 @@ export function DigitalEducator(p: Props) {
   return (
     <div className={`educator-shell ${immersive ? "edu-immersive" : ""}`} ref={rootRef} data-testid="educator-view">
       <header className="edu-header">
-        <div className="edu-brand"><span className="edu-brand-mark" aria-hidden="true"><BookOpen size={22}/></span><div><strong>ISL Caption Box</strong><span>Digital Educator · Learning preview</span></div></div>
+        <div className="edu-brand"><span className="edu-brand-mark" aria-hidden="true"><BookOpen size={22}/></span><div><strong>SignSaath</strong><span>Digital Educator · Learning preview</span></div></div>
         <button className="edu-button edu-quiet" onClick={p.onStudio}><ChevronLeft size={18}/> Studio</button>
       </header>
       <main className="edu-main">

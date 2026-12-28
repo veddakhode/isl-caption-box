@@ -1,4 +1,4 @@
-# ISL Caption Box — Chrome / Chromium Extension (MV3)
+# SignSaath — Chrome / Chromium Extension (MV3)
 
 This local prototype overlays the **visible source captions** of YouTube videos as a draggable, resizable text caption box. Optional English text translation is available through the local Pipeline API only after explicit opt-in. It does not interpret audio, download videos, or provide validated ISL signing.
 

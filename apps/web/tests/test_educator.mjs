@@ -135,7 +135,7 @@ try {
     console.log('Replacement media invalidates old timed captions; plain scripts cannot silently match; reattachment works');
     console.log('Local video, unmatched captions, CC/ISL availability, mute, volume, focus, speed, seek, replay and fullscreen passed');
   } else console.log('No local video fixture supplied; video-specific assertions skipped.');
-  await page.getByRole('button',{name:'Studio',exact:true}).click();await page.getByRole('heading',{name:'ISL Caption Box Studio'}).waitFor();
+  await page.getByRole('button',{name:'Studio',exact:true}).click();await page.getByRole('heading',{name:'SignSaath Studio'}).waitFor();
   assert.equal(await page.getByTestId('educator-view').count(),0);
   await page.goto(base+'/?export=1&view=educator',{waitUntil:'load'});await page.waitForFunction(()=>window.__ISL_EXPORT_API__?.ready,undefined,{timeout:30000});
   assert.equal(await page.getByTestId('educator-view').count(),0);assert.ok(await page.locator('[data-export-mode="1"]').isVisible());

@@ -146,6 +146,7 @@ jobs:
           ISL_TEST_VIDEO=/tmp/isl-educator-smoke.webm ISL_TEST_AUDIO_ONLY=/tmp/isl-audio-only.webm node tests/test_local_uploads_browser.mjs
           node tests/test_educator_camera_browser.mjs
           node tests/test_learn_empty.mjs
+          node tests/test_brand_text.mjs
           node tests/test_educator_resize_regression.mjs
           node tests/test_plan_boundary_browser.mjs
           node tests/test_live_avatar_viewport.mjs

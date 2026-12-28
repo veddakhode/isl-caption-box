@@ -53,6 +53,24 @@ try {
   const caption=page.locator('.islcb-caption-text');
   const english=page.locator('.islcb-source-line');
   await caption.waitFor();
+  const manifest=JSON.parse(fs.readFileSync(new URL('../manifest.json',import.meta.url),'utf8'));
+  assert.equal(manifest.name,'SignSaath');assert.equal(manifest.action.default_title,'SignSaath');
+  assert.equal(await page.locator('.islcb-brand').textContent(),'SignSaath');
+  assert.equal(await page.locator('.islcb-brand').evaluate(n=>getComputedStyle(n).textTransform),'none');
+  assert.equal(await page.getByRole('region',{name:'SignSaath text captions'}).count(),1);
+  await page.getByRole('button',{name:'S',exact:true}).click();
+  const fit=await page.evaluate(()=>{
+    const controls=document.querySelector('.islcb-controls').getBoundingClientRect();
+    const badge=document.querySelector('.islcb-title-group .islcb-badge:last-child').getBoundingClientRect();
+    const root=document.querySelector('.islcb-root').getBoundingClientRect();
+    return controls.right<=root.right&&badge.right<=root.right&&(badge.right<=controls.left||controls.top>=badge.bottom);
+  });
+  assert.ok(fit,'new name and caption controls fit small overlay');
+  await page.getByRole('button',{name:'M',exact:true}).click();
+  await page.getByRole('button',{name:'Minimize SignSaath captions'}).click();
+  const restore=page.getByRole('button',{name:'Restore SignSaath captions'});
+  assert.match(await restore.textContent(),/SignSaath/);
+  await restore.click();
   assert.equal(await caption.textContent(),'Hello');
   assert.equal(await page.locator('iframe').count(),0);
   assert.equal(await page.getByRole('button',{name:'3D off'}).isDisabled(),true);
@@ -146,6 +164,8 @@ try {
   const popupHtml=fs.readFileSync(new URL('../popup.html',import.meta.url),'utf8')
     .replace(/<script[^>]*><\/script>/g,'').replace(/<link[^>]+>/g,'');
   await popup.setContent(popupHtml);
+  assert.equal(await popup.title(),'SignSaath');
+  assert.equal(await popup.getByRole('heading',{name:'SignSaath',exact:true}).count(),1);
   await popup.addScriptTag({path:fileURLToPath(new URL('../privacy.js',import.meta.url))});
   await popup.addScriptTag({path:fileURLToPath(new URL('../popup.js',import.meta.url))});
   await popup.waitForFunction(()=>document.querySelector('#healthText').textContent.includes('Local translation off'));

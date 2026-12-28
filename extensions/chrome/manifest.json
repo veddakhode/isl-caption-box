@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "ISL Caption Box",
+  "name": "SignSaath",
   "version": "0.1.1",
   "description": "YouTube text captions with opt-in loopback English translation. 3D ISL preview disabled pending a secure capture bridge.",
   "permissions": [
@@ -15,7 +15,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "ISL Caption Box",
+    "default_title": "SignSaath",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

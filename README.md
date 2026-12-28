@@ -1,4 +1,6 @@
-# isl-caption-box
+# SignSaath
+
+SignSaath is the product name of this existing `isl-caption-box` repository. Package names, commands, APIs and historical assets remain unchanged. This is an experimental accessibility project; branding does not establish native signing validation, content rights, affiliation or production release.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Commercial Safety](https://img.shields.io/badge/Policy-MIT%20%7C%20Apache--2.0%20%7C%20CC%20BY%204.0-2ea44f)](docs/LICENSES_AND_DATA.md)

@@ -314,6 +314,7 @@ export function App() {
   // Keep optional mode background consistent in full-page and immersive layouts.
   useEffect(() => {
     const active = educatorMode && !exportMode;
+    document.title = exportMode ? 'Overlay export | SignSaath' : active ? 'Digital Educator | SignSaath' : 'SignSaath Studio';
     document.documentElement.classList.toggle('is-educator-mode', active);
     document.body.classList.toggle('is-educator-mode', active);
     return () => {document.documentElement.classList.remove('is-educator-mode');document.body.classList.remove('is-educator-mode');};
@@ -866,7 +867,7 @@ export function App() {
           </div>
           <div className="brand-copy">
             <div className="brand-title-row">
-              <h1 className="brand-title">ISL Caption Box Studio</h1>
+              <h1 className="brand-title">SignSaath Studio</h1>
               <span className="version-chip">v{plan.version}</span>
             </div>
             <p className="brand-subtitle">

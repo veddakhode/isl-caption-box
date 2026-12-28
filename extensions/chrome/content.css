@@ -104,6 +104,7 @@
 /* Header & drag handle */
 .islcb-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -120,6 +121,7 @@
 
 .islcb-title-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -147,7 +149,7 @@
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
+  text-transform: none;
   color: var(--islcb-text);
   white-space: nowrap;
 }
