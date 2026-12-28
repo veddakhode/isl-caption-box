@@ -52,4 +52,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
 
-CMD ["isl-caption", "serve", "--host", "0.0.0.0", "--port", "8000", "--lexicon", "/app/data/lexicon/manifest.json"]
+# The web proxy and pipeline share a private Compose network. Compose publishes
+# host ports on loopback only; this internal opt-in is not public authentication.
+CMD ["isl-caption", "serve", "--host", "0.0.0.0", "--allow-isolated-network-bind", "--port", "8000", "--lexicon", "/app/data/lexicon/manifest.json"]

@@ -34,6 +34,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     serve_cmd = sub.add_parser("serve", help="Run the optional FastAPI HTTP server.")
     serve_cmd.add_argument("--host", default="127.0.0.1")
+    serve_cmd.add_argument(
+        "--allow-isolated-network-bind", action="store_true",
+        help="Explicitly permit a non-loopback listener only inside an isolated trusted network "
+             "(e.g. the local Docker Compose network). This does not authenticate callers.",
+    )
     serve_cmd.add_argument("--port", type=int, default=8000)
     serve_cmd.add_argument("--lexicon", dest="lexicon_manifest", default=None)
     serve_cmd.add_argument("--allow-non-commercial", action="store_true")
@@ -83,6 +88,16 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    non_loopback = args.host not in {"127.0.0.1", "::1", "localhost"}
+    if non_loopback and not args.allow_isolated_network_bind:
+        print(
+            "Refusing a non-loopback listener. Use localhost for local development. "
+            "Only an isolated trusted network may explicitly opt in with "
+            "--allow-isolated-network-bind. The local prototype is not a public authenticated service.",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         import uvicorn  # type: ignore[import-not-found]
         from .api import create_app
@@ -98,8 +113,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_non_commercial=args.allow_non_commercial,
     )
     from .service_limits import MAX_WS_MESSAGE_BYTES
-    if args.host not in {"127.0.0.1", "::1", "localhost"}:
-        print("Warning: non-loopback binding is intended only for an isolated trusted proxy/container. "
+    if non_loopback:
+        print("Warning: non-loopback binding was explicitly enabled for an isolated trusted network. "
               "The local prototype is not a public authenticated service.", file=sys.stderr)
     uvicorn.run(api_app, host=args.host, port=args.port, ws_max_size=MAX_WS_MESSAGE_BYTES,
                 ws_max_queue=16, limit_concurrency=32, timeout_keep_alive=5)
