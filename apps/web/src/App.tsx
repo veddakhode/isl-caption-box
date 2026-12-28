@@ -876,6 +876,7 @@ export function App() {
         </div>
 
         <div className="header-badges">
+          <a className="btn btn--secondary learn-studio-link" href="/learn">Learn ISL</a>
           <button type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
           <span className="pill-badge pill-badge--teal">
             <span className="status-dot status-dot--teal" aria-hidden="true" />
