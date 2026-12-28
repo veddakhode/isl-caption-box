@@ -156,6 +156,30 @@ jobs:
           docker compose -f deploy/docker-compose.yml logs --no-color
           docker compose -f deploy/docker-compose.yml down -v
 
+  extension-bridge-b0-proof:
+    name: Private extension bridge B0 installed-browser proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check isolated proof protocol and reproducible build
+        run: |
+          for f in extensions/chrome/proof/*.js extensions/chrome/proof/*.mjs; do
+            node --check "$f"
+          done
+          node extensions/chrome/proof/test-proof-vm.mjs
+      - name: Install full Playwright Chromium (same as staging browser tests)
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+      - name: Verify actual unpacked proof extension in temporary Chromium profile
+        run: node extensions/chrome/proof/test-proof-installed.mjs
+
   scripts-and-extension:
     name: Scripts, JSON, and optional modules
     runs-on: ubuntu-latest
