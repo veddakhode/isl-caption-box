@@ -12,6 +12,10 @@ Paste a script or `.srt`/`.vtt` subtitles (or stream live captions) in **English
 
 ---
 
+## Digital Educator (optional preview)
+
+Open **Digital Educator** in the Studio header or visit `?view=educator`. This optional learning player shares the current CaptionPlan and local video/VRM selection. It uses the existing articulated rig, separate captions, independent CC/ISL controls, responsive layout and adjustable desktop split. Load a matching local subtitle track; sample captions are not silently applied to unrelated video. **Studio, live input, extension and `?export=1` remain separate, existing modes.** Captured and generated signing are unvalidated previews, not replacements for native review. See `docs/DIGITAL_EDUCATOR.md` for implementation scope and QA.
+
 ## Visual Showcase
 
 | Hand Clarity **ON** *(Deaf-friendly contrast)* | Hand Clarity **OFF** *(Original white shirt)* | Frameless Export Mode (`?export=1`) |

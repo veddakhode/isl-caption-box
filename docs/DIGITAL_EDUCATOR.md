@@ -1,0 +1,16 @@
+# Digital Educator player foundation
+
+The optional `?view=educator` view follows the approved Digital Educator handoff's warm porcelain, deep teal, ink caption strip and mist-blue signer direction. No visual reference, disputed model or invented lesson footage is bundled. The existing articulated preview rig has educator-only warm matte colors and is labeled honestly. Open it from the Studio header; return to Studio without losing the selected plan or video. Export and extension entry paths take precedence and remain unchanged.
+
+## Included
+
+- Local lesson video stays on device and uses `object-fit: contain`. Upload matching timed captions; the default demo plan is not silently displayed over unrelated video. Open Studio for script, live, avatar and export workflows.
+- Desktop 60/40 default, bounded draggable/keyboard separator, 5/10-point steps and layout presets. Stacks when minimum video/signer panel widths cannot be maintained. Signer focus keeps the video media clock/audio running; CC off collapses captions and ISL off releases the signer pane without stopping the shared clock.
+- Separate opaque caption strip with size and available English pivot controls; visible explicit CC/ISL states, missing/unverified/failed status, play/pause/replay/seek/speed/mute/volume, local upload and complete-player fullscreen or immersive fallback.
+- Educational camera uses 38° vertical field of view, added safety margin and existing all-distal-point guard, expands only if needed during playback, recalculates after layout changes; observed guard projection in browser tests is a geometric QA measure, not complete mesh or linguistic validation.
+
+## Browser QA
+
+Run `npm run build` in `apps/web`. Start local staging (see `deploy/README.md`). In `apps/web` install Playwright locally and Chromium, then `ISL_SMOKE_URL=http://127.0.0.1:4173 node tests/test_educator.mjs`. Set `ISL_TEST_VIDEO` to an authorized local short WebM video fixture of >3 seconds to test the actual media controls; set `ISL_QA_SCREENSHOT_DIR` for private screenshots. The test checks viewport reflow, keyboard split, layout toggles, observed guard projection, default Studio and export precedence. No external media used.
+
+This is a bounded foundation, not final accessibility compliance. Remaining: reviewed avatar, mesh-level signing-envelope coverage on diverse motion, native-signer validation, persistent per-orientation preferences, vertical mobile drag, expanded keyboard shortcut settings and user evaluation, formal multi-script/contrast/assistive-technology checks, hardware performance profiling, and real educational lesson evaluation. No WCAG or ISL accuracy claim.

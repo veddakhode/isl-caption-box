@@ -26,6 +26,7 @@ import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.t
 import { isExportModeUrl, registerExportHook } from './exportHook.ts';
 import { LOCAL_AVATAR_URL, localAvatarSelected } from './avatarPolicy.ts';
 import { LiveStreamPanel } from './LiveStreamPanel.tsx';
+import { DigitalEducator } from './DigitalEducator.tsx';
 import { SAMPLE_PLANS } from './samplePlans.ts';
 import {
   buildCaptionPlanOffline,
@@ -204,6 +205,7 @@ async function requestPipelinePlan(
 
 export function App() {
   const exportMode = useMemo(() => isExportModeUrl(), []);
+  const [educatorMode, setEducatorMode] = useState(() => new URLSearchParams(window.location.search).get("view") === "educator");
   const stageRef = useRef<CaptionBoxStageHandle | null>(null);
   const currentTimeRef = useRef<number>(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -229,6 +231,13 @@ export function App() {
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [videoName, setVideoName] = useState<string | null>(null);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [educatorPlaybackError, setEducatorPlaybackError] = useState<string | null>(null);
+  const [educatorRenderError, setEducatorRenderError] = useState<string | null>(null);
+  const [educatorGloss, setEducatorGloss] = useState(false);
+  const [educatorNmm, setEducatorNmm] = useState(false);
+  const [educatorTrails, setEducatorTrails] = useState(false);
+  const educatorDuration = educatorMode && videoUrl && videoDuration > 0 ? videoDuration : plan.duration_sec;
 
   const [vrmFile, setVrmFile] = useState<File | null>(null);
   const [useLocalMount, setUseLocalMount] = useState(() => localAvatarSelected(window.location.search));
@@ -266,6 +275,14 @@ export function App() {
       document.body.classList.remove('is-export-mode');
     }
   }, [exportMode]);
+
+  // Keep optional mode background consistent in full-page and immersive layouts.
+  useEffect(() => {
+    const active = educatorMode && !exportMode;
+    document.documentElement.classList.toggle('is-educator-mode', active);
+    document.body.classList.toggle('is-educator-mode', active);
+    return () => {document.documentElement.classList.remove('is-educator-mode');document.body.classList.remove('is-educator-mode');};
+  }, [educatorMode, exportMode]);
 
   // Register deterministic export hook on window.__ISL_EXPORT_API__.
   useEffect(() => {
@@ -401,16 +418,17 @@ export function App() {
 
   const seekTo = useCallback(
     (timeSec: number) => {
-      const clamped = Math.max(0, Math.min(plan.duration_sec, timeSec));
+      const clamped = Math.max(0, Math.min(educatorMode ? educatorDuration : plan.duration_sec, timeSec));
       currentTimeRef.current = clamped;
       setCurrentTime(clamped);
       if (videoRef.current && videoUrl) {
         const vDur = Number.isFinite(videoRef.current.duration) ? videoRef.current.duration : clamped;
-        videoRef.current.currentTime = Math.min(clamped, Math.max(0, vDur - 0.05));
+        videoRef.current.currentTime = Math.min(clamped, Math.max(0, vDur - (educatorMode ? 0 : 0.05)));
       }
-      stageRef.current?.renderTimeExact(clamped, true);
+      stageRef.current?.renderTimeExact(Math.min(clamped, plan.duration_sec), true);
+      currentTimeRef.current = clamped;
     },
-    [plan.duration_sec, videoUrl],
+    [plan.duration_sec, videoUrl, educatorMode, educatorDuration],
   );
 
   const handlePlayPause = useCallback(() => {
@@ -418,18 +436,19 @@ export function App() {
       setIsPlaying(false);
       videoRef.current?.pause();
     } else {
-      if (currentTimeRef.current >= plan.duration_sec - 0.05) {
+      if (educatorMode) setEducatorPlaybackError(null);
+      if (currentTimeRef.current >= (educatorMode ? educatorDuration : plan.duration_sec) - 0.05) {
         seekTo(0);
       }
       setIsPlaying(true);
       if (videoRef.current && videoUrl) {
         videoRef.current.playbackRate = playbackRate;
         videoRef.current.play().catch(() => {
-          // Autoplay guard: fallback cleanly to internal clock if video refuses play.
+          if (educatorMode) { setIsPlaying(false); setEducatorPlaybackError("Video could not start. Try Play again or choose another video."); }
         });
       }
     }
-  }, [isPlaying, plan.duration_sec, playbackRate, seekTo, videoUrl]);
+  }, [isPlaying, plan.duration_sec, playbackRate, seekTo, videoUrl, educatorMode, educatorDuration]);
 
   const handleReset = useCallback(() => {
     setIsPlaying(false);
@@ -559,6 +578,8 @@ export function App() {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
+    videoRef.current?.pause();
+    if (videoRef.current && Number.isFinite(videoRef.current.duration)) videoRef.current.currentTime = 0;
     setScriptInput(text);
     const localPlan = buildCaptionPlanOffline(text, 30);
     setPlan(localPlan);
@@ -576,6 +597,7 @@ export function App() {
       if (!file) return;
       if (videoUrl) URL.revokeObjectURL(videoUrl);
       const nextUrl = URL.createObjectURL(file);
+      videoRef.current?.pause(); setVideoDuration(0); setEducatorPlaybackError(null);
       setVideoUrl(nextUrl);
       setVideoName(file.name);
       setPipEnabled(true);
@@ -589,11 +611,47 @@ export function App() {
 
   const handleClearVideo = useCallback(() => {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
+    videoRef.current?.pause();
+    setVideoDuration(0); setEducatorPlaybackError(null);
     setVideoUrl(null);
     setVideoName(null);
     setVideoEl(null);
     setIsPlaying(false);
   }, [videoUrl]);
+
+  const changePlayerView = useCallback((next: boolean) => {
+    videoRef.current?.pause(); setIsPlaying(false); setIsRigReady(false); setEducatorRenderError(null);
+    if (!next && currentTimeRef.current > plan.duration_sec) { currentTimeRef.current = plan.duration_sec; setCurrentTime(plan.duration_sec); }
+    if (next) setPlaybackRate(prev => prev > 1.5 ? 1 : prev);
+    setEducatorMode(next);
+    const url = new URL(window.location.href);
+    if (next) url.searchParams.set('view', 'educator'); else url.searchParams.delete('view');
+    window.history.replaceState(null, '', url);
+  }, [plan.duration_sec]);
+  const handleEducatorMetadata = useCallback((el: HTMLVideoElement) => {
+    if (!Number.isFinite(el.duration) || el.duration <= 0) return;
+    setVideoDuration(el.duration); setEducatorPlaybackError(null);
+    el.playbackRate = playbackRate;
+    const next = Math.min(el.duration, currentTimeRef.current);
+    el.currentTime = next; currentTimeRef.current = next; setCurrentTime(next);
+  }, [playbackRate]);
+  const handleEducatorVideoTime = useCallback((time: number) => {
+    currentTimeRef.current = time; setCurrentTime(time);
+    if (!isPlaying) { stageRef.current?.renderTimeExact(Math.min(time, plan.duration_sec), true); currentTimeRef.current = time; }
+  }, [isPlaying, plan.duration_sec]);
+  const handleEducatorStageTime = useCallback((time: number) => {
+    const actual = videoRef.current && videoUrl ? videoRef.current.currentTime : time;
+    currentTimeRef.current = actual; setCurrentTime(actual);
+  }, [videoUrl]);
+  const handleEducatorVideoEnd = useCallback(() => {
+    setIsPlaying(false);
+    const actual = videoRef.current?.currentTime ?? currentTimeRef.current;
+    currentTimeRef.current = actual; setCurrentTime(actual);
+  }, []);
+  const handleEducatorVideoError = useCallback(() => {
+    setIsPlaying(false); setVideoDuration(0); setEducatorPlaybackError('This video could not be played. Choose another local video.');
+  }, []);
+  const handleEducatorReady = useCallback((ready: boolean, error?: string | null) => { setIsRigReady(ready); setEducatorRenderError(error ?? null); }, []);
 
   const handleVrmUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -692,6 +750,21 @@ export function App() {
     );
   }
 
+  if (educatorMode) {
+    return <DigitalEducator plan={plan} planUsable={!videoUrl || !SAMPLE_PLANS.some(sample => sample.id === selectedPreset)} videoUrl={videoUrl} videoName={videoName} videoElement={videoEl} videoDuration={videoDuration}
+      duration={educatorDuration} time={currentTime} playing={isPlaying} rate={playbackRate} playbackError={educatorPlaybackError}
+      avatar={avatarStatus} rigReady={isRigReady} renderError={educatorRenderError} onStudio={() => changePlayerView(false)}
+      onVideoRef={handleVideoRef} onVideoMetadata={handleEducatorMetadata} onVideoTime={handleEducatorVideoTime}
+      onVideoEnd={handleEducatorVideoEnd} onVideoError={handleEducatorVideoError} onUploadVideo={handleVideoUpload}
+      onUploadCaptions={handleSubtitleUpload} onRemoveVideo={handleClearVideo} onPlayPause={handlePlayPause} onSeek={seekTo} onReset={handleReset} onRate={handleSpeedChange}
+      showGloss={educatorGloss} showNmm={educatorNmm} handClarity={handClarityMode} motionTrails={educatorTrails}
+      onGloss={setEducatorGloss} onNmm={setEducatorNmm} onHandClarity={setHandClarityMode} onMotionTrails={setEducatorTrails}
+      signer={<CaptionBoxStage ref={stageRef} plan={plan} currentTimeRef={currentTimeRef} isPlaying={isPlaying} playbackRate={playbackRate}
+        videoElement={videoEl} vrmFile={vrmFile} exportMode={false} presentation="educator" boxSize="L" showGloss={educatorGloss}
+        showNmm={educatorNmm} showMotionTrails={educatorTrails} handClarityMode={handClarityMode} defaultAvatarUrl={selectedAvatarUrl}
+        onTimeUpdate={handleEducatorStageTime} onEnded={() => setIsPlaying(false)} onAvatarInfoChange={setAvatarStatus} onReadyChange={handleEducatorReady} />}/>;
+  }
+
   const activeCueId =
     plan.cues.find((c) => currentTime >= c.start_sec && currentTime <= c.end_sec)?.id ?? null;
   const avatarVersionLabel = avatarStatus.vrmVersion ?? '1.0';
@@ -720,6 +793,7 @@ export function App() {
         </div>
 
         <div className="header-badges">
+          <button type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
           <span className="pill-badge pill-badge--teal">
             <span className="status-dot status-dot--teal" aria-hidden="true" />
             {plan.source_language_label}
@@ -755,6 +829,7 @@ export function App() {
                 src={videoUrl}
                 className="base-video"
                 playsInline
+                onLoadedMetadata={e => handleEducatorMetadata(e.currentTarget)}
                 onEnded={() => setIsPlaying(false)}
                 onTimeUpdate={(e) => {
                   if (!isPlaying) {

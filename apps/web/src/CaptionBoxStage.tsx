@@ -51,6 +51,7 @@ export interface CaptionBoxStageProps {
   videoElement: HTMLVideoElement | null;
   vrmFile: File | null;
   exportMode: boolean;
+  presentation?: "studio" | "educator";
   boxSize: BoxSize;
   showGloss: boolean;
   showNmm: boolean;
@@ -60,7 +61,7 @@ export interface CaptionBoxStageProps {
   onTimeUpdate: (timeSec: number) => void;
   onEnded: () => void;
   onAvatarInfoChange?: (info: { mode: 'builtin' | 'vrm'; name: string; vrmVersion?: string; error?: string | null }) => void;
-  onReadyChange?: (ready: boolean) => void;
+  onReadyChange?: (ready: boolean, renderError?: string | null) => void;
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -240,6 +241,8 @@ const TRACKED_GUARD_BONES: ReadonlyArray<{ bone: VRMHumanBoneName; pad: number }
   { bone: 'rightRingDistal', pad: 0.045 },
   { bone: 'rightLittleDistal', pad: 0.045 },
 ];
+
+const EDUCATOR_GUARD_BONES: ReadonlyArray<{bone: VRMHumanBoneName; pad: number}> = [...TRACKED_GUARD_BONES, {bone:"leftUpperArm",pad:.07}, {bone:"rightUpperArm",pad:.07}, {bone:"hips",pad:.07}];
 
 const _tmpHead = new THREE.Vector3();
 const _tmpChest = new THREE.Vector3();
@@ -545,6 +548,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       videoElement,
       vrmFile,
       exportMode,
+      presentation = "studio",
       boxSize,
       showGloss,
       showNmm,
@@ -575,6 +579,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     const showMotionTrailsRef = useRef<boolean>(showMotionTrails);
     const handClarityModeRef = useRef<boolean>(handClarityMode);
     const exportModeRef = useRef<boolean>(exportMode);
+    const presentationRef = useRef(presentation);
     const lastTrailTimeRef = useRef<number>(0);
     const onTimeUpdateRef = useRef(onTimeUpdate);
     const onEndedRef = useRef(onEnded);
@@ -646,7 +651,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           if (needY > reqDist) reqDist = needY;
         };
 
-        for (const entry of TRACKED_GUARD_BONES) {
+        for (const entry of presentationRef.current === "educator" ? EDUCATOR_GUARD_BONES : TRACKED_GUARD_BONES) {
           const node = rig.getBoneNode(entry.bone);
           if (!node) continue;
           node.getWorldPosition(_tmpPt);
@@ -687,7 +692,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
             if (ay > maxAbsNdc) maxAbsNdc = ay;
           };
 
-          for (const entry of TRACKED_GUARD_BONES) {
+          for (const entry of presentationRef.current === "educator" ? EDUCATOR_GUARD_BONES : TRACKED_GUARD_BONES) {
             const node = rig.getBoneNode(entry.bone);
             if (!node) continue;
             node.getWorldPosition(_tmpPt);
@@ -712,7 +717,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     const applyCameraFraming = useCallback(
       (camera: THREE.PerspectiveCamera, width: number, height: number, snapDistance = false) => {
         const env = envelopeRef.current;
-        const baseDist = computeBaseCameraDistance(camera, env, width, height, exportModeRef.current);
+        const baseDist = computeBaseCameraDistance(camera, env, width, height, exportModeRef.current) * (presentationRef.current === "educator" ? 1.06 : 1);
         baseDistanceRef.current = baseDist;
         const nextDist = snapDistance ? baseDist : Math.max(baseDist, currentDistanceRef.current);
         currentDistanceRef.current = nextDist;
@@ -742,6 +747,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     showMotionTrailsRef.current = showMotionTrails;
     handClarityModeRef.current = handClarityMode;
     exportModeRef.current = exportMode;
+    presentationRef.current = presentation;
     onTimeUpdateRef.current = onTimeUpdate;
     onEndedRef.current = onEnded;
     onAvatarInfoChangeRef.current = onAvatarInfoChange;
@@ -786,6 +792,9 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
             let nextDist: number;
             if (snap) {
               nextDist = Math.max(baseDistanceRef.current, requiredDist);
+            } else if (presentationRef.current === "educator") {
+              // Stable framing in a lesson: expand only if necessary, never chase hands inward.
+              nextDist = Math.max(curDist, requiredDist, baseDistanceRef.current);
             } else if (requiredDist > curDist) {
               // Fast damped zoom-out so hands stay comfortably inside the box border.
               const outAlpha = 1 - Math.exp(-16 * Math.max(0.008, deltaSec));
@@ -812,7 +821,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           } catch (err) {
             const message = err instanceof Error ? err.message : 'WebGL render failed.';
             webglErrorRef.current = message; setWebglError(message);
-            rigReadyRef.current = false; onReadyChangeRef.current?.(false);
+            rigReadyRef.current = false; onReadyChangeRef.current?.(false, message);
           }
         }
         syncOverlay(activePlan, timeSec, forceOverlay, flushOverlay);
@@ -833,7 +842,20 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       const t = currentTimeRef.current;
       const snap = resolveCueSnapshot(p, t);
       const rig = rigRef.current;
+      const camera = cameraRef.current;
+      let framing: ISLExportState['framing'];
+      if (presentationRef.current === "educator" && rig && camera) {
+        let maxAbsNdc=0, tracked=0;
+        for (const {bone} of EDUCATOR_GUARD_BONES) {
+          const node=rig.getBoneNode(bone); if(!node)continue;
+          node.getWorldPosition(_tmpPt); _tmpProj.copy(_tmpPt).project(camera);
+          maxAbsNdc=Math.max(maxAbsNdc,Math.abs(_tmpProj.x),Math.abs(_tmpProj.y)); tracked++;
+        }
+        const head=rig.getBoneNode('head'); if(head){head.getWorldPosition(_tmpPt);_tmpPt.y+=envelopeRef.current.crownOffset;_tmpProj.copy(_tmpPt).project(camera);maxAbsNdc=Math.max(maxAbsNdc,Math.abs(_tmpProj.x),Math.abs(_tmpProj.y));tracked++;}
+        framing={maxAbsNdc,tracked};
+      }
       return {
+        framing,
         ready: rigReadyRef.current && !webglErrorRef.current && !avatarErrorRef.current,
         timeSec: t,
         durationSec: p.duration_sec,
@@ -885,7 +907,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const message = err instanceof Error ? err.message : 'WebGL initialization failed.';
         webglErrorRef.current = message;
         setWebglError(message);
-        onReadyChangeRef.current?.(false);
+        onReadyChangeRef.current?.(false, message);
         return;
       }
 
@@ -897,7 +919,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
 
       const scene = new THREE.Scene();
 
-      const camera = new THREE.PerspectiveCamera(32, 1, 0.08, 30);
+      const camera = new THREE.PerspectiveCamera(presentationRef.current === "educator" ? 38 : 32, 1, 0.08, 30);
       camera.position.set(
         BUILTIN_FRAMING.center.x,
         BUILTIN_FRAMING.center.y + CAMERA_Y_OFFSET,
@@ -949,7 +971,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       }
       trailsRef.current = trails;
 
-      const builtIn = createBuiltInSigner();
+      const builtIn = createBuiltInSigner({educator: presentationRef.current === "educator"});
       scene.add(builtIn.root);
       rigRef.current = builtIn;
       envelopeRef.current = computeSigningEnvelopeFromRig(builtIn, exportModeRef.current);
@@ -974,13 +996,13 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
 
       const contextLost = (event: Event) => {
         event.preventDefault(); webglErrorRef.current = 'WebGL context lost.';
-        setWebglError(webglErrorRef.current); rigReadyRef.current = false; onReadyChangeRef.current?.(false);
+        setWebglError(webglErrorRef.current); rigReadyRef.current = false; onReadyChangeRef.current?.(false, webglErrorRef.current);
       };
       const contextRestored = () => {
         webglErrorRef.current = null; setWebglError(null);
         const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, false);
         rigReadyRef.current = rendered && selectionSettledRef.current && !avatarErrorRef.current;
-        onReadyChangeRef.current?.(rigReadyRef.current);
+        onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current);
       };
       canvas.addEventListener('webglcontextlost', contextLost);
       canvas.addEventListener('webglcontextrestored', contextRestored);
@@ -1061,10 +1083,10 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, true);
         selectionSettledRef.current = true;
         rigReadyRef.current = rendered && !info.error && !webglErrorRef.current;
-        onAvatarInfoChangeRef.current?.(info); onReadyChangeRef.current?.(rigReadyRef.current);
+        onAvatarInfoChangeRef.current?.(info); onReadyChangeRef.current?.(rigReadyRef.current, webglErrorRef.current);
       };
       const applyBuiltInFallback = (errorMessage: string | null) => {
-        const builtIn = rigRef.current?.mode === 'builtin' ? rigRef.current : createBuiltInSigner();
+        const builtIn = rigRef.current?.mode === 'builtin' ? rigRef.current : createBuiltInSigner({educator: presentationRef.current === "educator"});
         commitRenderedRig(builtIn, { mode: 'builtin', name: builtIn.name, error: errorMessage });
       };
       const selected = vrmFile ? loadVRMAvatarFromFile(vrmFile) : defaultAvatarUrl ? loadVRMAvatarFromUrl(defaultAvatarUrl) : null;
@@ -1101,6 +1123,25 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
             cancelVideoFrameCallback?: (handle: number) => void;
           })
         | null;
+
+      if (presentationRef.current === 'educator' && videoElement) {
+        // Read actual media time, including buffering and speed; this keeps the signer
+        // synchronized even when the learner selects focus and the video is hidden.
+        let handle=0, previous=-1;
+        const tick=()=>{
+          if(!isPlayingRef.current)return;
+          const actual=videoElement.currentTime;
+          if(actual !== previous && Number.isFinite(actual)) {
+            const delta=previous<0 ? 1/30 : Math.max(.001,Math.min(.1,actual-previous));
+            previous=actual;
+            renderSceneAtTime(Math.min(planRef.current.duration_sec,actual),delta,false,false);
+            onTimeUpdateRef.current(actual);
+          }
+          handle=requestAnimationFrame(tick);
+        };
+        handle=requestAnimationFrame(tick);
+        return ()=>cancelAnimationFrame(handle);
+      }
 
       if (rvfcVideo && typeof rvfcVideo.requestVideoFrameCallback === 'function') {
         let active = true;
@@ -1174,6 +1215,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           'isl-caption-box',
           `isl-caption-box--${boxSize.toLowerCase()}`,
           exportMode ? 'isl-caption-box--export' : '',
+          presentation === 'educator' ? 'isl-caption-box--educator' : '',
         ]
           .filter(Boolean)
           .join(' ')}
@@ -1184,18 +1226,18 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         aria-label="Indian Sign Language caption box"
       >
         {/* Top subtle status row (kept minimal & clean in export mode) */}
-        <div className="isl-box-header">
-          <span
+        {(presentation !== "educator" || (showNmm && overlay.token && overlay.nmm !== "neutral" && overlay.poseSource !== "fingerspell_placeholder")) && <div className="isl-box-header">
+          {presentation !== "educator" && <span
             className={`isl-honesty-badge ${sourceMeta.isLexicon ? 'isl-honesty-badge--lexicon' : 'isl-honesty-badge--baseline'}`}
           >
             {sourceMeta.text}
-          </span>
+          </span>}
           {showNmm && overlay.token && overlay.poseSource !== 'fingerspell_placeholder' && overlay.nmm !== 'neutral' && (
             <span className={`isl-nmm-badge isl-nmm-badge--${nmmMeta.tone}`}>
               {nmmMeta.badge} · {nmmMeta.cue}
             </span>
           )}
-        </div>
+        </div>}
 
         {/* Transparent WebGL signer canvas */}
         <div className="isl-canvas-wrap" ref={containerRef}>
@@ -1209,7 +1251,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         </div>
 
         {/* Caption + Active ISL Gloss bar */}
-        <div className="isl-subtitle-strip">
+        {(presentation !== "educator" || (showGloss && overlay.token)) && <div className="isl-subtitle-strip">
           {showGloss && overlay.token && (
             <div className="isl-gloss-row">
               <span className="isl-gloss-label">ISL GLOSS</span>
@@ -1233,14 +1275,14 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
             </div>
           )}
 
-          <p className="isl-subtitle-text" lang={plan.source_language.slice(0, 2)}>
+          {presentation !== "educator" && <p className="isl-subtitle-text" lang={plan.source_language.slice(0, 2)}>
             {overlay.cue ? overlay.cue.source_text : 'Ready — press Play to preview ISL caption box'}
-          </p>
+          </p>}
 
-          {overlay.cue?.english_text && plan.source_language !== 'eng_Latn' && (
+          {presentation !== 'educator' && overlay.cue?.english_text && plan.source_language !== 'eng_Latn' && (
             <p className="isl-subtitle-pivot">{overlay.cue.english_text}</p>
           )}
-        </div>
+        </div>}
       </div>
     );
   },

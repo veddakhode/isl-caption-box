@@ -31,7 +31,8 @@ function disposeObjectTree(root: THREE.Object3D): void {
  *  - Left arm extends along +X, right arm along -X
  *  - Palms face -Y with thumb on the +Z radial side
  */
-export function createBuiltInSigner(): HumanoidRigAdapter {
+export function createBuiltInSigner(options: { educator?: boolean } = {}): HumanoidRigAdapter {
+  const educationalPalette = options.educator === true;
   const root = new THREE.Group();
   root.name = 'BuiltInISLSigner';
 
@@ -47,31 +48,31 @@ export function createBuiltInSigner(): HumanoidRigAdapter {
 
   // High-legibility matte broadcast palette: dark matte sleeves frame lighter warm hands for razor-sharp fingers.
   const skinMat = new THREE.MeshStandardMaterial({
-    color: 0xeedbcb,
+    color: educationalPalette ? 0xbd8868 : 0xeedbcb,
     roughness: 0.54,
     metalness: 0.02,
   });
   const knuckleMat = new THREE.MeshStandardMaterial({
-    color: 0xcfb59d,
+    color: educationalPalette ? 0xa87559 : 0xcfb59d,
     roughness: 0.62,
     metalness: 0.03,
   });
   const jacketMat = new THREE.MeshStandardMaterial({
-    color: 0x182230,
+    color: educationalPalette ? 0x182c43 : 0x182230,
     roughness: 0.88,
     metalness: 0.03,
   });
   const collarMat = new THREE.MeshStandardMaterial({
-    color: 0xd9dfe6,
+    color: educationalPalette ? 0x203650 : 0xd9dfe6,
     roughness: 0.88,
     metalness: 0.01,
   });
   const accentMat = new THREE.MeshStandardMaterial({
-    color: 0x2dd4bf,
-    roughness: 0.42,
-    metalness: 0.12,
-    emissive: 0x0b3a35,
-    emissiveIntensity: 0.3,
+    color: educationalPalette ? 0x203650 : 0x2dd4bf,
+    roughness: educationalPalette ? 0.88 : 0.42,
+    metalness: educationalPalette ? 0.02 : 0.12,
+    emissive: educationalPalette ? 0x000000 : 0x0b3a35,
+    emissiveIntensity: educationalPalette ? 0 : 0.3,
   });
   const hairMat = new THREE.MeshStandardMaterial({
     color: 0x171d26,

@@ -151,6 +151,8 @@ export interface ISLExportState {
   avatarName: string;
   avatarError?: string | null;
   renderError?: string | null;
+  /** Observed educational viewport guard-bone projection, not anatomy validation. */
+  framing?: {maxAbsNdc:number;tracked:number};
   sourceLanguage: string;
   planVersion: string;
   translationBackend: TranslationBackend;
