@@ -177,3 +177,16 @@ html.is-educator-mode,body.is-educator-mode,body.is-educator-mode #root {backgro
 .edu-text-button {min-height:44px;}
 @media(min-width:761px){.edu-grid:not(.edu-stacked) .edu-video-panel,.edu-grid:not(.edu-stacked) .edu-signer-panel {height:clamp(350px,min(38vw,calc(100dvh - 440px)),500px);} .edu-grid.edu-signer-focus:not(.edu-stacked) .edu-signer-panel {height:clamp(420px,49vw,640px);}.edu-grid.edu-isl-off:not(.edu-stacked) .edu-video-panel {height:clamp(340px,45vw,580px);} .edu-grid.edu-isl-off:not(.edu-stacked) .edu-signer-panel,.edu-grid.edu-signer-focus:not(.edu-stacked) .edu-video-panel{height:1px;}}
 @media(max-width:760px){.edu-title h1{font-size:1.375rem;}.edu-eyebrow{font-size:.66rem;}.edu-main{padding:16px 12px max(20px,env(safe-area-inset-bottom));}.edu-brand strong{font-size:1.1rem;}}
+
+/* Stacked divider: same accessible splitter, independent bounded portrait sizes. */
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) {grid-template-areas:'video' 'divider' 'signer' 'caption' 'controls';row-gap:6px;}
+.edu-grid.edu-stacked.edu-cc-off:not(.edu-isl-off):not(.edu-signer-focus) {grid-template-areas:'video' 'divider' 'signer' 'controls';}
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) .edu-divider {display:flex;min-height:44px;cursor:row-resize;gap:7px;touch-action:none;}
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) .edu-video-surface {height:var(--edu-mobile-video);aspect-ratio:auto;min-height:0;flex:none;}
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) .edu-video-surface--empty {min-height:206px;}
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) .edu-signer-panel {height:auto;}
+.edu-grid.edu-stacked:not(.edu-isl-off):not(.edu-signer-focus) .edu-signer-surface {height:var(--edu-mobile-signer);min-height:250px;flex:none;}
+.edu-split-value {font-size:.64rem;font-weight:700;font-variant-numeric:tabular-nums;}
+.edu-grid:not(.edu-stacked) .edu-divider {flex-direction:column;gap:5px;}
+.edu-layout-adjust {display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:.82rem;color:#455a64;}
+.edu-layout-adjust .edu-button {min-width:44px;}

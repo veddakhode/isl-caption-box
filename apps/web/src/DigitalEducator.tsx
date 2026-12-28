@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react';
-import { AlertTriangle, BookOpen, Captions, ChevronLeft, Film, GripVertical, Hand, Maximize, Minimize, Pause, Play, RotateCcw, Settings2, Upload, Volume2, VolumeX } from 'lucide-react';
+import { AlertTriangle, BookOpen, Captions, ChevronLeft, Film, GripHorizontal, GripVertical, Hand, Maximize, Minimize, Pause, Play, RotateCcw, Settings2, Upload, Volume2, VolumeX } from 'lucide-react';
 import type { CaptionPlan } from './types.ts';
+import { clampShare, defaultEduLayout, persistEduLayout, portraitMediaBounds, presetVideoShare, readEduLayout, type EduPreset } from './educatorLayout.ts';
 import './digitalEducator.css';
 
 interface Props {
@@ -42,7 +43,6 @@ interface Props {
   onMotionTrails: (show: boolean) => void;
 }
 const RATES = [0.5, 0.75, 1, 1.25, 1.5];
-const PRESETS: Record<string, number> = {balanced:60,equal:50,signer:35,video:70};
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const clock = (t: number) => {
   const seconds = Number.isFinite(t) ? Math.max(0, Math.floor(t)) : 0;
@@ -52,16 +52,23 @@ const clock = (t: number) => {
 export function DigitalEducator(p: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
-  const [videoShare, setVideoShare] = useState(60);
-  const [layout, setLayout] = useState("balanced");
-  const [gridWidth, setGridWidth] = useState(0);
-  const precedingSplit = useRef(60);
-  useEffect(() => { const node=gridRef.current; if (!node) return; const update=()=>setGridWidth(node.clientWidth); update(); const ro=new ResizeObserver(update); ro.observe(node); return ()=>ro.disconnect(); }, []);
+  const [preferences,setPreferences]=useState(readEduLayout);
+  const [gridWidth,setGridWidth]=useState(0);
+  const precedingSplit=useRef(60);
+  const dragStart=useRef<{x:number;y:number;share:number}|null>(null);
+  useEffect(()=>persistEduLayout(preferences),[preferences]);
+  useEffect(()=>{const node=gridRef.current;if(!node)return;const update=()=>setGridWidth(node.clientWidth);update();const ro=new ResizeObserver(update);ro.observe(node);return()=>ro.disconnect();},[]);
   const usableWidth=Math.max(1,gridWidth-44);
-  const stacked=gridWidth>0 && usableWidth<700;
-  const minShare=stacked||!gridWidth?35:Math.max(35,Math.ceil(360/usableWidth*100));
-  const maxShare=stacked||!gridWidth?70:Math.min(70,Math.floor(100-320/usableWidth*100));
-  const share=clamp(videoShare,minShare,maxShare);
+  const stacked=gridWidth>0&&usableWidth<700;
+  const arrangement=stacked?'stacked':'wide';
+  const choice=preferences[arrangement];
+  const layout=choice.preset;
+  const portrait=portraitMediaBounds(gridWidth||340,Boolean(p.videoUrl));
+  const minShare=stacked?portrait.min:!gridWidth?35:Math.max(35,Math.ceil(360/usableWidth*100));
+  const maxShare=stacked?portrait.max:!gridWidth?70:Math.min(70,Math.floor(100-320/usableWidth*100));
+  const share=clampShare(choice.video,minShare,maxShare);
+  const mobileVideoHeight=Math.round(portrait.total*share/100);
+  const mobileSignerHeight=portrait.total-mobileVideoHeight;
   const [cc, setCc] = useState(true);
   const [isl, setIsl] = useState(true);
   const [pivot, setPivot] = useState(true);
@@ -97,16 +104,20 @@ export function DigitalEducator(p: Props) {
   const hideSigner = !isl || unavailable || blocked;
   const signStatus = !isl ? 'ISL preview off' : p.renderError ? 'Signer unavailable: WebGL error' : p.avatar.error ? 'Selected avatar failed · built-in fallback only' : !p.planUsable ? 'No matching timed caption plan · signing unavailable' : !cue ? 'No timed sign at this point' : !token || token.pose_source === 'fingerspell_placeholder' ? 'Sign unavailable · text only' : !p.rigReady ? 'Loading preview signer…' : token.pose_origin === 'neural_generated' ? 'AI-generated motion · unvalidated' : token.pose_source === 'lexicon' ? 'Captured motion · unvalidated' : 'Procedural preview · unvalidated';
   const canPlay = p.duration > 0 && (!p.videoUrl || p.videoDuration > 0);
-  const chooseLayout = (next:string) => {
-    if (next === "videoOnly") { setIsl(false); return; }
-    setIsl(true); setLayout(next);
-    if (next in PRESETS) setVideoShare(PRESETS[next]);
+  const chooseLayout=(next: string)=>{
+    if(next==='videoOnly'){setIsl(false);return;}
+    const preset=next as EduPreset;
+    setIsl(true);
+    setPreferences(prev=>({...prev,[arrangement]:{preset,video:presetVideoShare(preset,arrangement,prev[arrangement].video)}}));
   };
-  const adjustSplit = (value:number) => { setLayout("custom");setVideoShare(clamp(value,minShare,maxShare)); };
-  const updateSplit = (clientX: number) => {
-    const box = gridRef.current?.getBoundingClientRect();
-    if (box && box.width > 0) adjustSplit(Math.round((clientX - box.left - 22) / usableWidth * 100));
+  const adjustSplit=(value:number)=>setPreferences(prev=>({...prev,[arrangement]:{preset:'custom',video:clampShare(Math.round(value),minShare,maxShare)}}));
+  const updateSplit=(clientX:number,clientY:number)=>{
+    const start=dragStart.current;
+    if(!start)return;
+    const delta=stacked?(clientY-start.y)/portrait.total*100:(clientX-start.x)/usableWidth*100;
+    adjustSplit(start.share+delta);
   };
+  const resetLayouts=()=>setPreferences(defaultEduLayout());
   const captionText = cc && cue ? cue.source_text : cc ? (!p.planUsable ? 'Load matching timed captions for this lesson. Sample captions are not automatically synchronized.' : 'No timed caption at this point.') : 'Captions are off.';
   return (
     <div className={`educator-shell ${immersive ? "edu-immersive" : ""}`} ref={rootRef} data-testid="educator-view">
@@ -120,7 +131,7 @@ export function DigitalEducator(p: Props) {
 
         </div>
         <div className="edu-workspace">
-          <div className={`edu-grid ${stacked ? "edu-stacked" : ""} ${!cc ? "edu-cc-off" : ""} ${!isl ? "edu-isl-off" : ""} ${isl && layout==="focus" ? "edu-signer-focus" : ""}`} ref={gridRef} style={{'--edu-video-fr': `${share}fr`, '--edu-sign-fr': `${100-share}fr`} as CSSProperties}>
+          <div className={`edu-grid ${stacked ? "edu-stacked" : ""} ${!cc ? "edu-cc-off" : ""} ${!isl ? "edu-isl-off" : ""} ${isl && layout==="focus" ? "edu-signer-focus" : ""}`} ref={gridRef} style={{'--edu-video-fr': `${share}fr`, '--edu-sign-fr': `${100-share}fr`, '--edu-mobile-video': `${mobileVideoHeight}px`, '--edu-mobile-signer': `${mobileSignerHeight}px`} as CSSProperties}>
             <section className="edu-video-panel" aria-label="Lesson video" aria-hidden={isl && layout==="focus"}>
               <div className="edu-panel-heading"><div><Film size={17}/><h2>Lesson video</h2></div><span>{p.videoUrl ? 'Local file' : 'Not loaded'}</span></div>
               <div className={`edu-video-surface ${p.videoUrl ? "" : "edu-video-surface--empty"}`}>
@@ -131,7 +142,16 @@ export function DigitalEducator(p: Props) {
               </div>
               <div className="edu-video-footer"><span>{p.videoUrl ? 'Video stays on this device; matching caption timing is user-supplied.' : 'Captions are timed text, not automatic video transcription.'}</span>{p.videoUrl && <button className="edu-text-button" onClick={p.onRemoveVideo}>Remove video</button>}</div>
             </section>
-            <div role="separator" aria-label="Resize video and signer panels" aria-orientation="vertical" aria-valuemin={minShare} aria-valuemax={maxShare} aria-valuenow={share} aria-valuetext={`${share}% video, ${100-share}% signer`} tabIndex={0} className="edu-divider" onFocus={()=>{precedingSplit.current=share;}} onPointerDown={e => {precedingSplit.current=share;e.currentTarget.setPointerCapture(e.pointerId);updateSplit(e.clientX);}} onPointerMove={e => {if(e.currentTarget.hasPointerCapture(e.pointerId)) updateSplit(e.clientX);}} onPointerUp={()=>{const snap=[35,50,60,65,70].find(n=>Math.abs(n-share)<=2);if(snap!==undefined)adjustSplit(snap);}} onDoubleClick={()=>chooseLayout('balanced')} onKeyDown={e=>{let next:number|undefined;const step=e.shiftKey?10:5;if(e.key==='ArrowLeft')next=share-step;if(e.key==='ArrowRight')next=share+step;if(e.key==='Home')next=maxShare;if(e.key==='End')next=minShare;if(e.key==='Escape')next=precedingSplit.current;if(next!==undefined){e.preventDefault();adjustSplit(next);}}}><GripVertical size={18}/></div>
+            <div role="separator" aria-label="Resize video and signer panels" aria-orientation={stacked?'horizontal':'vertical'} aria-valuemin={minShare} aria-valuemax={maxShare} aria-valuenow={share} aria-valuetext={`${share}% video, ${100-share}% signer`} tabIndex={0} className="edu-divider"
+              onFocus={()=>{precedingSplit.current=share;}}
+              onPointerDown={e=>{precedingSplit.current=share;dragStart.current={x:e.clientX,y:e.clientY,share};e.currentTarget.setPointerCapture(e.pointerId);}}
+              onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))updateSplit(e.clientX,e.clientY);}}
+              onPointerUp={()=>{dragStart.current=null;const snap=[35,40,50,60,65,70].find(n=>Math.abs(n-share)<=2);if(snap!==undefined)adjustSplit(snap);}}
+              onPointerCancel={()=>{dragStart.current=null;adjustSplit(precedingSplit.current);}}
+              onDoubleClick={()=>chooseLayout('balanced')}
+              onKeyDown={e=>{let next:number|undefined;const step=e.shiftKey?10:5;if((!stacked&&e.key==='ArrowLeft')||(stacked&&e.key==='ArrowUp'))next=share-step;if((!stacked&&e.key==='ArrowRight')||(stacked&&e.key==='ArrowDown'))next=share+step;if(e.key==='Home')next=maxShare;if(e.key==='End')next=minShare;if(e.key==='Escape')next=precedingSplit.current;if(next!==undefined){e.preventDefault();adjustSplit(next);}}}>
+              {stacked?<GripHorizontal size={18}/>:<GripVertical size={18}/>}<span className="edu-split-value" aria-hidden="true">{share}%/{100-share}%</span>
+            </div>
             <section className="edu-signer-panel" aria-label="Indian Sign Language preview" aria-hidden={!isl}>
               <div className="edu-panel-heading"><div><Hand size={17}/><h2>ISL signing preview</h2></div><span>{p.avatar.mode === 'vrm' ? 'Local VRM' : 'Built-in rig'}</span></div>
               <div className="edu-sign-status" role={p.avatar.error || blocked ? 'alert' : undefined}><AlertTriangle size={15}/><span>{signStatus}</span></div>
@@ -170,7 +190,7 @@ export function DigitalEducator(p: Props) {
         </div>
         <div className="edu-bottom">
           <section className="edu-input-card"><div><h2>Lesson materials</h2><p>Use your local video and an existing timed caption plan.</p></div><div className="edu-input-actions"><label className="edu-button edu-quiet"><Upload size={16}/> {p.videoUrl ? 'Replace video' : 'Choose video'}<input type="file" aria-label="Choose or replace lesson video" accept="video/*" onChange={p.onUploadVideo}/></label><label className="edu-button edu-quiet"><Captions size={17}/> Load captions<input type="file" aria-label="Load timed captions" accept=".srt,.vtt,.txt" onChange={p.onUploadCaptions}/></label><button className="edu-button edu-quiet" onClick={p.onStudio}>Edit plan in Studio</button></div></section>
-          <details className="edu-settings"><summary><Settings2 size={19}/> Accessibility settings</summary><div className="edu-settings-grid"><label>Caption size<select value={captionSize} onChange={e => setCaptionSize(e.target.value)}><option value="standard">Standard</option><option value="large">Large</option><option value="extra">Extra large</option></select></label><label><input type="checkbox" checked={pivot} onChange={e=>setPivot(e.target.checked)}/> English translation (when available)</label><label><input type="checkbox" checked={p.showGloss} onChange={e=>p.onGloss(e.target.checked)}/> Gloss labels</label><label><input type="checkbox" checked={p.showNmm} onChange={e=>p.onNmm(e.target.checked)}/> Facial marker badges</label><label><input type="checkbox" checked={p.handClarity} onChange={e=>p.onHandClarity(e.target.checked)}/> Hand clarity</label><label><input type="checkbox" checked={p.motionTrails} onChange={e=>p.onMotionTrails(e.target.checked)}/> Motion trails</label></div></details>
+          <details className="edu-settings"><summary><Settings2 size={19}/> Accessibility settings</summary><div className="edu-settings-grid"><div className="edu-layout-adjust"><span>Signer size: {100-share}%</span><button className="edu-button edu-quiet" aria-label="Decrease signer size" disabled={!isl||layout==='focus'||share>=maxShare} onClick={()=>adjustSplit(share+5)}>−</button><button className="edu-button edu-quiet" aria-label="Increase signer size" disabled={!isl||layout==='focus'||share<=minShare} onClick={()=>adjustSplit(share-5)}>+</button><button className="edu-button edu-quiet" onClick={resetLayouts}>Reset layout</button></div><label>Caption size<select value={captionSize} onChange={e => setCaptionSize(e.target.value)}><option value="standard">Standard</option><option value="large">Large</option><option value="extra">Extra large</option></select></label><label><input type="checkbox" checked={pivot} onChange={e=>setPivot(e.target.checked)}/> English translation (when available)</label><label><input type="checkbox" checked={p.showGloss} onChange={e=>p.onGloss(e.target.checked)}/> Gloss labels</label><label><input type="checkbox" checked={p.showNmm} onChange={e=>p.onNmm(e.target.checked)}/> Facial marker badges</label><label><input type="checkbox" checked={p.handClarity} onChange={e=>p.onHandClarity(e.target.checked)}/> Hand clarity</label><label><input type="checkbox" checked={p.motionTrails} onChange={e=>p.onMotionTrails(e.target.checked)}/> Motion trails</label></div></details>
         </div>
         <p className="edu-trust"><AlertTriangle size={15}/> Signing is an unvalidated preview, not a replacement for an ISL interpreter. Use the captions when motion is missing or uncertain.</p>
       </main>

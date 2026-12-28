@@ -58,7 +58,24 @@ try {
   for(const width of viewportWidths){await page.setViewportSize({width,height:width===1920?1080:844});await page.waitForTimeout(180);await checkOverflow();}
   await page.setViewportSize({width:390,height:844});await page.waitForTimeout(250);
   const mv=await videoPanel.boundingBox(),ms=await signerPanel.boundingBox(),mc=await captions.boundingBox();assert.ok(ms.y>mv.y&&mc.y>ms.y);assert.ok(mv.height<=360&&ms.height<=480, `Mobile media panel grew unexpectedly: ${mv.height}/${ms.height}`);
-  assert.equal(await divider.isVisible(),false);assert.ok(await page.getByRole('button',{name:'Mute audio'}).isVisible());
+  assert.ok(await divider.isVisible());assert.equal(await divider.getAttribute('aria-orientation'),'horizontal');
+  assert.ok(await page.getByRole('button',{name:'Mute audio'}).isVisible());
+  const portraitBefore=Number(await divider.getAttribute('aria-valuenow'));
+  await divider.focus();await divider.press('ArrowDown');
+  const portraitAfter=Number(await divider.getAttribute('aria-valuenow'));
+  assert.equal(portraitAfter,Math.min(portraitBefore+5,Number(await divider.getAttribute('aria-valuemax'))));
+  await divider.press('Shift+ArrowDown');const largerVideo=Number(await divider.getAttribute('aria-valuenow'));
+  assert.equal(largerVideo,Math.min(portraitAfter+10,Number(await divider.getAttribute('aria-valuemax'))));
+  await divider.press('Escape');assert.equal(Number(await divider.getAttribute('aria-valuenow')),portraitBefore);
+  await divider.press('ArrowDown');const savedPortrait=Number(await divider.getAttribute('aria-valuenow'));
+  await page.setViewportSize({width:1366,height:900});await page.waitForTimeout(200);assert.equal(await divider.getAttribute('aria-orientation'),'vertical');assert.equal(Number(await divider.getAttribute('aria-valuenow')),60);
+  await page.setViewportSize({width:390,height:844});await page.waitForTimeout(200);assert.equal(Number(await divider.getAttribute('aria-valuenow')),savedPortrait);
+  await page.reload({waitUntil:'load'});await page.waitForFunction(()=>window.__ISL_EXPORT_API__?.ready,undefined,{timeout:30000});await page.waitForFunction(()=>document.querySelector('[role=separator]')?.getAttribute('aria-orientation')==='horizontal');
+  assert.equal(Number(await divider.getAttribute('aria-valuenow')),savedPortrait);
+  const grip=await divider.boundingBox();await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2);await page.mouse.down();await page.mouse.move(grip.x+grip.width/2,grip.y+grip.height/2-22,{steps:3});await page.mouse.up();assert.ok(Number(await divider.getAttribute('aria-valuenow'))<savedPortrait);
+  await page.locator('.edu-settings summary').click();const beforeButton=Number(await divider.getAttribute('aria-valuenow'));await page.getByRole('button',{name:'Decrease signer size'}).click();assert.equal(Number(await divider.getAttribute('aria-valuenow')),Math.min(beforeButton+5,Number(await divider.getAttribute('aria-valuemax'))));
+  await page.getByRole('button',{name:'Reset layout'}).click();assert.equal(Number(await divider.getAttribute('aria-valuenow')),portraitBefore);await page.locator('.edu-settings summary').click();
+  console.log('Mobile vertical drag, keyboard/presets, separate wide/stacked persistence and reset passed');
   console.log('Mobile frame bounds',await checkFraming(14));
   await page.evaluate(()=>window.__ISL_EXPORT_API__.setTime(1));
   if(screenshots)await page.screenshot({path:path.join(screenshots,'educator-mobile.png'),fullPage:true});
