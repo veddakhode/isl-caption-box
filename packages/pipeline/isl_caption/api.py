@@ -242,6 +242,12 @@ def create_app(
                     "source_language_label": tr.source_language_label,
                     "detector_backend": tr.detector_backend,
                     "translation_backend": tr.translation_backend,
+                    "cue_language_routes": [
+                        {**route.to_dict(), "cue_id": cue.id,
+                         "translation_backend": tr.cue_translation_backends[index],
+                         "translation_available": tr.can_gloss(index)}
+                        for index, (cue, route) in enumerate(zip(cues, tr.cue_language_routes))
+                    ],
                     "duration_sec": duration_sec,
                     "cues": [cue.to_dict() for cue in cues],
                     "warnings": warnings,

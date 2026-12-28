@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+import math
 import os
 import re
+import unicodedata
 from typing import Any
 
 from .schema import TranslationBackend
@@ -225,9 +228,9 @@ _MARATHI_WORDS = frozenset(
     {"आहे", "आहेत", "नाही", "तुम्ही", "आम्ही", "आपण", "कसे", "कसा", "काय", "कुठे", "माझे", "तुमचे", "आणि", "मध्ये", "झाले", "करतो", "करते", "होय"}
 )
 _NEPALI_WORDS = frozenset(
-    {"छ", "छन्", "छैन", "हो", "हुनुहुन्छ", "तपाईं", "तपाई", "म", "राम्रो", "कस्तो", "गर्छु", "गर्नुहुन्छ", "बाट", "तथा", "पनि", "अनि", "सन्चै", "नमस्ते"}
+    {"छ", "छन्", "छैन", "हो", "हुनुहुन्छ", "तपाईं", "तपाई", "म", "राम्रो", "कस्तो", "गर्छु", "गर्नुहुन्छ", "बाट", "तथा", "पनि", "अनि", "सन्चै", "नमस्ते", "जान्नँ", "भोलि"}
 )
-_NEPALI_EXCLUSIVE = frozenset({"छ", "छन्", "छैन", "हुनुहुन्छ", "तपाईं", "तपाई", "कस्तो", "गर्छु", "सन्चै", "राम्रो"})
+_NEPALI_EXCLUSIVE = frozenset({"छ", "छन्", "छैन", "हुनुहुन्छ", "तपाईं", "तपाई", "कस्तो", "गर्छु", "सन्चै", "राम्रो", "जान्नँ", "भोलि"})
 _SANSKRIT_WORDS = frozenset(
     {"अस्ति", "सन्ति", "नमः", "भवान्", "भवति", "अहम्", "किम्", "इति", "एव", "गच्छति", "पठति", "कुत्र", "मम", "तव", "सर्वे", "शुभम्", "धन्यवादाः"}
 )
@@ -251,6 +254,23 @@ _KASHMIRI_ARAB_CHARS = frozenset("ۄۆؠٲٳࢠ")
 _KASHMIRI_ARAB_WORDS = frozenset({"کٲشُر", "تُہؠ", "بہٕ", "کیاہ", "چھُ", "آداب"})
 
 
+@dataclass(frozen=True, slots=True)
+class LanguageRoute:
+    """Per-cue LID evidence; canonical MT tag is not a transliteration."""
+
+    language: str
+    detector_backend: str
+    raw_label: str | None = None
+    confidence: float | None = None
+    status: str = "ready"
+    warning: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"language": self.language, "detector_backend": self.detector_backend,
+                "raw_label": self.raw_label, "confidence": self.confidence,
+                "status": self.status, "warning": self.warning}
+
+
 @dataclass(slots=True)
 class TranslationResult:
     """Output from language detection and optional English pivot translation."""
@@ -263,6 +283,8 @@ class TranslationResult:
     detector_backend: str = "unicode_heuristic"
     # Distinguishes actually translated cues from source text retained for display.
     cue_translation_available: list[bool] = field(default_factory=list)
+    cue_language_routes: list[LanguageRoute] = field(default_factory=list)
+    cue_translation_backends: list[TranslationBackend] = field(default_factory=list)
 
     def can_gloss(self, index: int) -> bool:
         return self.cue_translation_available[index]
@@ -288,6 +310,13 @@ def list_languages(include_alternates: bool = True) -> list[dict[str, Any]]:
     return items
 
 
+# IndicLID emits e.g. hin_Latn independently of IndicTrans2's hin_Deva.
+# The mapping is only a canonical destination tag; Latin input remains unavailable
+# until a validated transliterator exists. Never feed Roman text to a native model.
+_ROMAN_TAGS = {f"{code.split('_')[0]}_latn": code for code, info in SUPPORTED_LANGUAGES.items()
+               if info.scheduled and info.is_primary_tag}
+
+
 def normalize_language_tag(tag: str | None) -> str | None:
     """Normalize a user-supplied language tag to canonical Flores-200 format, or None for auto."""
     if tag is None:
@@ -302,6 +331,8 @@ def normalize_language_tag(tag: str | None) -> str | None:
     alias_key = cleaned.lower().replace("-", "_")
     if alias_key in LANGUAGE_ALIASES:
         return LANGUAGE_ALIASES[alias_key]
+    if alias_key in _ROMAN_TAGS:
+        return _ROMAN_TAGS[alias_key]
     raise ValueError(
         f"Unsupported language tag: {tag!r}. Use 'auto' or a supported Flores-200 tag "
         f"(e.g. 'eng_Latn', 'hin_Deva', 'tam_Taml', 'ben_Beng')."
@@ -326,7 +357,8 @@ def _count_scripts(text: str) -> dict[str, int]:
     }
     for ch in text:
         cp = ord(ch)
-        if (0x0041 <= cp <= 0x005A) or (0x0061 <= cp <= 0x007A):
+        if ((0x0041 <= cp <= 0x005A) or (0x0061 <= cp <= 0x007A)
+                or (unicodedata.category(ch).startswith("L") and unicodedata.name(ch, "").startswith("LATIN "))):
             counts["latin"] += 1
         elif 0x0900 <= cp <= 0x097F or 0xA8E0 <= cp <= 0xA8FF:
             if ch in {"।", "॥"}:
@@ -414,7 +446,7 @@ def _disambiguate_devanagari(text: str) -> str:
     # Tie-breaker prefers Hindi unless another Devanagari language clearly leads.
     best_lang = max(scores.items(), key=lambda item: (item[1], item[0] == "hin_Deva"))[0]
     if scores[best_lang] == 0:
-        return "hin_Deva"
+        return "und"
     return best_lang
 
 
@@ -440,70 +472,150 @@ def _disambiguate_arabic_script(text: str) -> str:
     words = _tokenize_script_words(text)
     if any(w in _KASHMIRI_ARAB_WORDS for w in words):
         return "kas_Arab"
-    return "urd_Arab"
+    urdu_markers = {"میں", "آپ", "ہم", "تم", "ہے", "ہیں", "نہیں", "آج", "کل", "کیا", "کیسے", "کتنے", "بجے", "کہاں", "شکریہ", "ہاں", "سلام"}
+    if any(w in urdu_markers for w in words) or _normalize_phrase(text) in CURATED_DEMO_PHRASES["urd_Arab"]:
+        return "urd_Arab"
+    return "und"
 
 
-def _try_indiclid(text: str) -> str | None:
-    """Attempt language identification with optional AI4Bharat/IndicLID if locally configured."""
-    model_path = os.environ.get("INDICLID_MODEL_PATH")
-    if not model_path or not os.path.exists(model_path):
+# Small, conservative guardrails, not a general-purpose language classifier.
+# Shared English/Indic names are deliberately excluded. Require distinctive
+# evidence before routing Roman Hindi; otherwise prefer explicit language choice.
+_ROMAN_HINDI_STRONG = frozenset({"nahi", "nahin", "nhi", "chahiye", "chahie", "mujhe", "tumne", "jaunga", "jaaunga", "jaungi", "paani", "kitne", "kaise", "kahan", "kyun", "kya", "raha", "rahi", "sakta", "sakti", "aaj", "rasta"})
+_ROMAN_HINDI_COMMON = frozenset({"kal", "main", "hai", "hain", "ghar", "tum", "aap", "baje", "pe", "aana", "jana", "liye", "do", "na", "mat", "ho", "se"})
+_ROMAN_SHORT_AMBIGUOUS = frozenset({"acha", "accha", "achha", "haan", "han", "ha", "na", "nahi", "nahin", "nhi", "kal", "aaj", "hai", "ok", "namaste", "namaskar"})
+_SHARED_SHORT = frozenset({"नमस्कार", "ना", "السلام عليكم"})
+_EN_EVIDENCE = frozenset("i you he she it we they my our your their his her am is are was were be been being do does did not no don't cannot can't will would can could should have has had the a an and or for of to in on at by from with about what why who where when how please hello hi hey thanks thank welcome yes good morning evening night sorry help school class exam home book water friend friends today tomorrow yesterday go come going meet meeting need want bring open close door stop start ready first next now later again time bus ticket notebook notebooks test left right turn phone online offline eat drink read write name understand see look learn live work number one two three four five six seven eight nine ten welcome goodbye happy hello world sign language india".split())
+# Common English spellings also used in Roman Hindi (do/main etc.) are not
+# sufficient evidence of code-switching. Function/content evidence is stronger.
+_EN_MIX_EVIDENCE = _EN_EVIDENCE - _ROMAN_HINDI_COMMON - frozenset({"hi", "hello", "school", "class", "exam", "ticket", "time", "meeting", "phone", "online", "please"})
+
+
+@lru_cache(maxsize=2)
+def _load_indiclid_model(path: str, mtime_ns: int, size: int) -> Any:
+    import fasttext  # type: ignore[import-not-found]
+    return fasttext.load_model(path)
+
+
+def _try_indiclid(text: str) -> tuple[str, float] | None:
+    """Return raw label and actual model confidence, not a guessed MT route."""
+    counts = _count_scripts(text)
+    path = os.environ.get("INDICLID_ROMAN_MODEL_PATH" if counts["latin"] else "INDICLID_NATIVE_MODEL_PATH")
+    path = path or os.environ.get("INDICLID_MODEL_PATH")  # legacy single-file config
+    if not path:
         return None
     try:
-        import fasttext  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    try:
-        model = fasttext.load_model(model_path)
-        labels, _probs = model.predict(text.replace("\n", " "), k=1)
-        if not labels:
+        resolved = os.path.realpath(path)
+        stat = os.stat(resolved)
+        model = _load_indiclid_model(resolved, stat.st_mtime_ns, stat.st_size)
+        labels, probs = model.predict(text.replace("\n", " "), k=1)
+        if not labels or len(probs) == 0:
             return None
         raw = str(labels[0]).replace("__label__", "").strip()
-        return normalize_language_tag(raw)
-    except Exception:
+        confidence = float(probs[0])
+        if not raw or not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            return None
+        return raw, confidence
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError, AttributeError):
         return None
 
 
-def detect_language(
-    text: str,
-    use_indiclid: bool = True,
-) -> tuple[str, str, list[str]]:
-    """Detect Flores-200 language tag via optional IndicLID or Unicode script heuristics."""
-    warnings: list[str] = []
+def _route_language(text: str, *, use_indiclid: bool, explicit: str | None = None,
+                    explicit_raw: str | None = None) -> LanguageRoute:
+    """Resolve one cue; fail closed on text whose route is not established."""
     sample = text.strip()
-    if not sample:
-        return "eng_Latn", "unicode_heuristic", warnings
-
-    if use_indiclid:
-        lid_tag = _try_indiclid(sample)
-        if lid_tag is not None:
-            return lid_tag, "indiclid", warnings
-
     counts = _count_scripts(sample)
-    dominant_script, dominant_count = max(counts.items(), key=lambda item: item[1])
-    if dominant_count == 0:
-        return "eng_Latn", "unicode_heuristic", warnings
+    # _count_scripts includes many block nonletters. For routing use actual
+    # script letters (including diacritics, detected by nearby letters), and
+    # do not treat digit/emoji/punctuation as a language.
+    letters = "".join(ch for ch in sample if unicodedata.category(ch).startswith("L"))
+    counts = _count_scripts(letters)
+    scripts = [key for key, count in counts.items() if count]
+    detector = "explicit" if explicit else "unicode_heuristic"
 
-    direct_map = {
-        "latin": "eng_Latn",
-        "tamil": "tam_Taml",
-        "telugu": "tel_Telu",
-        "gujarati": "guj_Gujr",
-        "kannada": "kan_Knda",
-        "malayalam": "mal_Mlym",
-        "gurmukhi": "pan_Guru",
-        "odia": "ory_Orya",
-        "ol_chiki": "sat_Olck",
-        "meetei": "mni_Mtei",
-    }
-    if dominant_script in direct_map:
-        return direct_map[dominant_script], "unicode_heuristic", warnings
-    if dominant_script == "devanagari":
-        return _disambiguate_devanagari(sample), "unicode_heuristic", warnings
-    if dominant_script == "bengali":
-        return _disambiguate_bengali_script(sample), "unicode_heuristic", warnings
-    if dominant_script == "arabic":
-        return _disambiguate_arabic_script(sample), "unicode_heuristic", warnings
-    return "eng_Latn", "unicode_heuristic", warnings
+    def stop(status: str, message: str, language: str = "und", raw: str | None = None,
+             confidence: float | None = None, backend: str = detector) -> LanguageRoute:
+        return LanguageRoute(language, backend, raw, confidence, status, message)
+
+    if not letters:
+        return stop("text_only", "No lexical text for language identification; retained as text only.", explicit or "und")
+    if len(scripts) != 1 or sum(counts.values()) != len(letters):
+        return stop("mixed_or_unsupported", "Mixed or unsupported script; retained as text only. Split or clarify the cue.", "mul" if len(scripts) > 1 else "und")
+    script = scripts[0]
+    # Shared words and Roman fragments are ambiguous without a user override.
+    words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", sample)
+    lower = set(w.casefold() for w in words)
+    strong = lower & _ROMAN_HINDI_STRONG
+    common = lower & _ROMAN_HINDI_COMMON
+    roman_evidence = script == "latin" and (len(strong) >= 2 or bool(strong and common) or len(common) >= 3)
+    mixed_roman = roman_evidence and bool(lower & _EN_MIX_EVIDENCE)
+
+    if explicit:
+        expected_script = SUPPORTED_LANGUAGES[explicit].script
+        expected_key = {"Latin":"latin", "Devanagari":"devanagari", "Bengali":"bengali", "Tamil":"tamil", "Telugu":"telugu", "Gujarati":"gujarati", "Kannada":"kannada", "Malayalam":"malayalam", "Gurmukhi":"gurmukhi", "Odia":"odia", "Arabic":"arabic", "Ol Chiki":"ol_chiki", "Meetei Mayek":"meetei"}[expected_script]
+        if script == "latin" and explicit != "eng_Latn":
+            return stop("romanized_text_only", "Romanized Indic text needs validated transliteration before translation; retained as text only.", explicit, explicit_raw)
+        if script != expected_key:
+            return stop("script_mismatch", "Source language override does not match cue script; retained as text only.", explicit, explicit_raw)
+        if explicit == "eng_Latn" and roman_evidence:
+            return stop("mixed_or_unsupported", "Cue appears to contain Roman Indic text despite English override; retained as text only.", explicit)
+        return LanguageRoute(explicit, detector, explicit_raw or explicit)
+
+    if sample.strip(" .!?।॥؟،") in _SHARED_SHORT or (script == "latin" and len(words) == 1 and lower & _ROMAN_SHORT_AMBIGUOUS):
+        return stop("ambiguous", "Short shared or Roman text has uncertain language; choose a source language or retain as text only.")
+    if mixed_roman:
+        return stop("mixed_or_unsupported", "Possible English/Roman Indic code-switch; retained as text only.", "mul")
+    if use_indiclid:
+        prediction = _try_indiclid(sample)
+        if prediction is not None:
+            raw, confidence = prediction
+            try:
+                lang = normalize_language_tag(raw)
+            except ValueError:
+                lang = None
+            if lang is None or confidence < 0.60:
+                return stop("ambiguous", "IndicLID prediction is unsupported or below the confidence threshold; retained as text only.", raw=raw, confidence=confidence, backend="indiclid")
+            if roman_evidence and lang == "eng_Latn":
+                return stop("romanized_text_only", "Roman Indic evidence conflicts with English LID; retained as text only.", "hin_Deva", raw, confidence, "indiclid")
+            if raw.lower().replace("-", "_") in _ROMAN_TAGS or (script == "latin" and lang != "eng_Latn"):
+                return stop("romanized_text_only", "IndicLID detected Roman Indic text; validated transliteration is unavailable, retained as text only.", lang, raw, confidence, "indiclid")
+            # Do not accept a model label whose script conflicts with the cue.
+            checked = _route_language(sample, use_indiclid=False, explicit=lang, explicit_raw=raw)
+            if checked.status != "ready":
+                return LanguageRoute(lang, "indiclid", raw, confidence, checked.status, checked.warning)
+            return LanguageRoute(lang, "indiclid", raw, confidence)
+
+    if roman_evidence:
+        return stop("romanized_text_only", "Likely Roman Hindi; validated transliteration is not available, so retained as text only.", "hin_Deva", "hin_Latn")
+    if script == "latin":
+        # Preserve conventional English phrases and capitalized English/name
+        # tokens; unknown lower-case fragments need an explicit source language.
+        if not lower or not (lower & _EN_EVIDENCE or all(w[:1].isupper() for w in words)):
+            return stop("ambiguous", "Latin script alone does not establish English; choose a source language or retain as text only.")
+        return LanguageRoute("eng_Latn", "unicode_heuristic")
+    direct = {"tamil":"tam_Taml", "telugu":"tel_Telu", "gujarati":"guj_Gujr", "kannada":"kan_Knda", "malayalam":"mal_Mlym", "gurmukhi":"pan_Guru", "odia":"ory_Orya", "ol_chiki":"sat_Olck", "meetei":"mni_Mtei"}
+    if script == "devanagari":
+        lang = _disambiguate_devanagari(sample)
+    elif script == "bengali":
+        lang = _disambiguate_bengali_script(sample)
+    elif script == "arabic":
+        lang = _disambiguate_arabic_script(sample)
+    else:
+        lang = direct[script]
+    if lang == "und":
+        phrase = _normalize_phrase(sample)
+        matches = [tag for tag, table in CURATED_DEMO_PHRASES.items() if phrase in table]
+        if len(matches) == 1:
+            lang = matches[0]
+        else:
+            return stop("ambiguous", "Shared script has insufficient language evidence; choose a source language or retain as text only.")
+    return LanguageRoute(lang, "unicode_heuristic")
+
+
+def detect_language(text: str, use_indiclid: bool = True) -> tuple[str, str, list[str]]:
+    """Compatibility wrapper; unknown/mixed routes use und/mul, never false English."""
+    route = _route_language(text, use_indiclid=use_indiclid)
+    return route.language, route.detector_backend, [route.warning] if route.warning else []
 
 
 def is_neural_translation_available() -> bool:
@@ -607,81 +719,76 @@ def translate_texts(
     source_lang: str | None = "auto",
     prefer_neural: bool = True,
 ) -> TranslationResult:
-    """Detect source language (if auto) and pivot Indic text to English."""
+    """Route each cue independently, batch same-language cues, and preserve order."""
+    explicit = normalize_language_tag(source_lang)
+    routes = [_route_language(text, use_indiclid=prefer_neural, explicit=explicit,
+                              explicit_raw=source_lang if explicit else None) for text in texts]
+    translations = list(texts)
+    available = [False] * len(texts)
+    backends: list[TranslationBackend] = ["passthrough_demo"] * len(texts)
     warnings: list[str] = []
-    explicit_lang = normalize_language_tag(source_lang)
-
-    if explicit_lang is not None:
-        resolved_lang = explicit_lang
-        detector_backend = "explicit"
+    groups: dict[str, list[int]] = {}
+    for i, route in enumerate(routes):
+        if route.warning:
+            warnings.append(f"Cue {i + 1}: {route.warning}")
+        if route.status != "ready":
+            continue
+        if route.language == "eng_Latn":
+            available[i] = True
+            backends[i] = "identity_en"
+        else:
+            groups.setdefault(route.language, []).append(i)
+    for lang, indices in groups.items():
+        group = [texts[i] for i in indices]
+        info = SUPPORTED_LANGUAGES[lang]
+        neural_out = None
+        if prefer_neural:
+            neural_out, neural_warning = _try_indictrans2(group, lang)
+            if neural_warning:
+                warnings.append(neural_warning)
+            if neural_out is not None and len(neural_out) == len(group) and all(
+                isinstance(out, str) and (out.strip() or not source.strip())
+                for source, out in zip(group, neural_out)
+            ):
+                for i, output in zip(indices, neural_out):
+                    translations[i], available[i], backends[i] = output, True, "indictrans2"
+                continue
+            if neural_out is not None:
+                warnings.append("Neural translation returned invalid cue count or empty output; using fallback.")
+        matched_count = 0
+        for i in indices:
+            output, matched = _heuristic_translate_one(texts[i], lang)
+            translations[i], available[i], backends[i] = output, matched, "heuristic_fallback"
+            matched_count += int(matched)
+        unmatched = len(indices) - matched_count
+        message = (f"Neural IndicTrans2 translation is unavailable for {info.label} ({lang}); "
+                   f"using heuristic_fallback ({matched_count}/{len(indices)} cue(s) matched the tiny demo phrase table")
+        if unmatched:
+            message += f", {unmatched} retained as text only (no signing); install extras [indic] and configure a local neural MT model)."
+        else:
+            message += "; this is NOT neural MT)."
+        warnings.append(message)
+    # Aggregate metadata remains schema-compatible. An ambiguous cue must not
+    # overrule a known document language, but every per-cue route is preserved.
+    known = {route.language for route in routes if route.language in SUPPORTED_LANGUAGES}
+    if len(known) > 1 or any(route.language == "mul" for route in routes):
+        lang, label = "mul", "Multiple languages"
+    elif len(known) == 1:
+        lang = next(iter(known)); label = SUPPORTED_LANGUAGES[lang].label
+    elif not routes and explicit:
+        lang, label = explicit, SUPPORTED_LANGUAGES[explicit].label
     else:
-        combined = " ".join(t for t in texts if t.strip())
-        resolved_lang, detector_backend, det_warnings = detect_language(
-            combined,
-            use_indiclid=prefer_neural,
-        )
-        warnings.extend(det_warnings)
-
-    info = SUPPORTED_LANGUAGES[resolved_lang]
-
-    if resolved_lang == "eng_Latn":
-        return TranslationResult(
-            source_language=resolved_lang,
-            source_language_label=info.label,
-            translation_backend="identity_en",
-            translations=list(texts),
-            warnings=warnings,
-            detector_backend=detector_backend,
-            cue_translation_available=[True] * len(texts),
-        )
-
-    if prefer_neural and texts:
-        neural_out, neural_warning = _try_indictrans2(texts, resolved_lang)
-        if neural_warning:
-            warnings.append(neural_warning)
-        if neural_out is not None and len(neural_out) == len(texts) and all(
-            isinstance(out, str) and (out.strip() or not source.strip())
-            for source, out in zip(texts, neural_out)
-        ):
-            return TranslationResult(
-                source_language=resolved_lang,
-                source_language_label=info.label,
-                translation_backend="indictrans2",
-                translations=neural_out,
-                warnings=warnings,
-                detector_backend=detector_backend,
-                cue_translation_available=[True] * len(texts),
-            )
-        if neural_out is not None:
-            warnings.append("Neural translation returned invalid cue count or empty output; using fallback.")
-
-    translated: list[str] = []
-    matched_count = 0
-    available: list[bool] = []
-    for text in texts:
-        out_text, matched = _heuristic_translate_one(text, resolved_lang)
-        translated.append(out_text)
-        available.append(matched)
-        if matched:
-            matched_count += 1
-
-    unmatched_count = len(texts) - matched_count
-    warning_msg = (
-        f"Neural IndicTrans2 translation is unavailable for {info.label} ({resolved_lang}); "
-        f"using heuristic_fallback ({matched_count}/{len(texts)} cue(s) matched the tiny demo phrase table"
-    )
-    if unmatched_count > 0:
-        warning_msg += f", {unmatched_count} retained as text only (no signing) — install extras [indic] and set INDICTRANS2_CT2_DIR or INDICTRANS2_AUTO_DOWNLOAD=1 for neural MT)."
+        lang, label = "und", "Undetermined language"
+    detector_set = {r.detector_backend for r in routes}
+    detector = next(iter(detector_set)) if len(detector_set) == 1 else ("mixed" if detector_set else "explicit" if explicit else "unicode_heuristic")
+    backend_set = set(backends)
+    if len(backend_set) == 1:
+        backend = next(iter(backend_set))
+    elif backend_set == {"heuristic_fallback", "passthrough_demo"}:
+        # Existing single-language fallback summary is retained for compatibility.
+        backend = "heuristic_fallback"
     else:
-        warning_msg += "; this is NOT neural MT)."
-    warnings.append(warning_msg)
-
-    return TranslationResult(
-        source_language=resolved_lang,
-        source_language_label=info.label,
-        translation_backend="heuristic_fallback",
-        translations=translated,
-        warnings=warnings,
-        detector_backend=detector_backend,
-        cue_translation_available=available,
-    )
+        backend = "passthrough_demo"
+        if backend_set:
+            warnings.append("Multiple per-cue translation routes; inspect cue-level availability and backends (aggregate passthrough_demo).")
+    return TranslationResult(lang, label, backend, translations, warnings, detector, available, routes, backends)
