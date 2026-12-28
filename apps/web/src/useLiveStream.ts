@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GlossToken, NMMTag, PoseSource, TokenType } from './types.ts';
+import type { StreamEmissionEvent, StreamPlanRequest, StreamPlanResult, StreamScope } from './liveAvatarQueue.ts';
+import { readBoundedStreamPlanResponse } from './streamPlanResponse.ts';
 
 export type LiveStreamStatus = 'idle' | 'connecting' | 'live_ws' | 'fallback_http' | 'error';
 
@@ -26,6 +28,7 @@ export interface StreamClause {
 
 export interface StreamUpdate {
   session_id: string;
+  stream_generation?: number;
   flushed: boolean;
   emitted: StreamClause[];
   pending_text: string;
@@ -45,6 +48,7 @@ export interface UseLiveStreamOptions {
   wsTimeoutMs?: number;
   httpTimeoutMs?: number;
   maxEmittedClauses?: number;
+  onStreamEvent?: (event: StreamEmissionEvent) => void;
 }
 
 export interface UseLiveStreamResult {
@@ -62,6 +66,7 @@ export interface UseLiveStreamResult {
   reset: () => Promise<void>;
   startMic: () => void;
   stopMic: () => void;
+  requestStreamPlan: (request: StreamPlanRequest, signal: AbortSignal) => Promise<StreamPlanResult>;
 }
 
 const DEFAULT_API_BASE_URL = '/';
@@ -300,6 +305,8 @@ export function isStreamUpdate(value: unknown): value is StreamUpdate {
   if (!isPlainRecord(value)) return false;
   return (
     typeof value.session_id === 'string' &&
+    (value.stream_generation === undefined || (Number.isSafeInteger(value.stream_generation) &&
+      (value.stream_generation as number) >= 0)) &&
     typeof value.flushed === 'boolean' &&
     Array.isArray(value.emitted) &&
     value.emitted.every(isStreamClause) &&
@@ -414,6 +421,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     wsTimeoutMs = DEFAULT_WS_TIMEOUT_MS,
     httpTimeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
     maxEmittedClauses = DEFAULT_MAX_EMITTED_CLAUSES,
+    onStreamEvent,
   } = options;
 
   const speechSupported = useMemo(() => getSpeechRecognitionCtor() !== null, []);
@@ -424,6 +432,20 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const sessionAudienceRef = useRef(endpoints.sessionUrl);
   const sessionRequestRef = useRef<Promise<string | null> | null>(null);
   const operationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const streamEventRef = useRef(onStreamEvent);
+  streamEventRef.current = onStreamEvent;
+  const streamScopeRef = useRef<StreamScope | null>(null);
+  const lastServerGenerationRef = useRef<number | undefined>(undefined);
+  const streamSerialRef = useRef(0);
+  const scopePrefixRef = useRef(globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2));
+  const notifyStream = useCallback((event: StreamEmissionEvent) => {
+    // A UI observer cannot disrupt the caption transport.
+    try { streamEventRef.current?.(event); } catch { /* observer errors isolated */ }
+  }, []);
+  const clearStreamScope = useCallback((reason: string) => {
+    streamScopeRef.current = null;
+    notifyStream({ type: 'clear', reason });
+  }, [notifyStream]);
 
   const [status, setStatus] = useState<LiveStreamStatus>('idle');
   const [isListening, setIsListening] = useState<boolean>(false);
@@ -525,6 +547,18 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
   const applyStreamUpdate = useCallback((update: StreamUpdate, latencyMs: number | null) => {
     if (unmountedRef.current || update.session_id !== sessionTokenRef.current) return;
+    const generation = update.stream_generation;
+    if (generation === undefined) {
+      if (update.emitted.length) notifyStream({ type: 'unavailable', reason: 'This API does not support authoritative live previews; captions only.' });
+    } else {
+      if (streamScopeRef.current?.generation !== generation) {
+        clearStreamScope('stream generation changed');
+        streamScopeRef.current = { streamKey: `${scopePrefixRef.current}-${++streamSerialRef.current}`, generation };
+      }
+      if (lastServerGenerationRef.current !== undefined && lastServerGenerationRef.current !== generation) setEmittedClauses([]);
+      lastServerGenerationRef.current = generation;
+      if (update.emitted.length) notifyStream({ type: 'emitted', scope: { ...streamScopeRef.current! }, clauses: update.emitted });
+    }
     setServerPendingText(update.pending_text);
     setSilenceDeadline(update.pending_text ? {
       // The server decides whether the clause is ready; a small scheduling
@@ -545,15 +579,17 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         return merged.length > cap ? merged.slice(merged.length - cap) : merged;
       });
     }
-  }, []);
+  }, [clearStreamScope, notifyStream]);
 
   const ensureSession = useCallback(async (): Promise<string | null> => {
     const cfg = configRef.current;
     if (sessionAudienceRef.current !== cfg.endpoints.sessionUrl) {
       // Never forward an issued bearer capability to a different API endpoint.
       sessionTokenRef.current = null;
+      lastServerGenerationRef.current = undefined;
       sessionAudienceRef.current = cfg.endpoints.sessionUrl;
       serverSessionActiveRef.current = false;
+      clearStreamScope('stream endpoint changed');
       closeSocketOnly();
       setServerPendingText('');
       setSilenceDeadline(null);
@@ -597,10 +633,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     } finally {
       if (sessionRequestRef.current === request) sessionRequestRef.current = null;
     }
-  }, [closeSocketOnly, setStatusSync]);
+  }, [clearStreamScope, closeSocketOnly, setStatusSync]);
 
   const clearExpiredSession = useCallback(() => {
+    clearStreamScope('stream session expired');
     sessionTokenRef.current = null;
+    lastServerGenerationRef.current = undefined;
     serverSessionActiveRef.current = false;
     streamOriginMsRef.current = performance.now();
     setServerPendingText('');
@@ -608,7 +646,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     setInterimText('');
     setEmittedClauses([]);
     setLastLatencyMs(null);
-  }, []);
+  }, [clearStreamScope]);
 
   const enqueueOperation = useCallback((work: () => Promise<void>): Promise<void> => {
     const epoch = sessionEpochRef.current;
@@ -914,6 +952,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     intentionalCloseRef.current = true;
     connectSeqRef.current += 1;
     sessionEpochRef.current += 1;
+    clearStreamScope('stream disconnected');
     closeSocketOnly();
     abortInFlightHttp();
     stopMic();
@@ -922,7 +961,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
       setStatusSync('idle');
       setError(null);
     }
-  }, [abortInFlightHttp, closeSocketOnly, setStatusSync, stopMic]);
+  }, [abortInFlightHttp, clearStreamScope, closeSocketOnly, setStatusSync, stopMic]);
 
   const sendChunk = useCallback(
     (text: string, kind: ChunkKind = 'rolling'): Promise<void> => {
@@ -946,6 +985,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const reset = useCallback(async (): Promise<void> => {
     if (unmountedRef.current) return;
     sessionEpochRef.current += 1;
+    clearStreamScope('stream reset');
     streamOriginMsRef.current = performance.now();
     setServerPendingText('');
     setSilenceDeadline(null);
@@ -962,7 +1002,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         await deliverChunk(buildRequestPayload('', false, true));
       }
     });
-  }, [buildRequestPayload, deliverChunk, enqueueOperation]);
+  }, [buildRequestPayload, clearStreamScope, deliverChunk, enqueueOperation]);
 
   // One timer per latest server response, not per word or recognition event.
   // The server remains authoritative about whether silence has exceeded its
@@ -1079,6 +1119,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
       unmountedRef.current = true;
       intentionalCloseRef.current = true;
       connectSeqRef.current += 1;
+      clearStreamScope('stream unmounted');
       closeSocketOnly();
       abortInFlightHttp();
       const rec = recognitionRef.current;
@@ -1094,7 +1135,58 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         }
       }
     };
-  }, [abortInFlightHttp, closeSocketOnly]);
+  }, [abortInFlightHttp, clearStreamScope, closeSocketOnly]);
+
+  const requestStreamPlan = useCallback(async (
+    request: StreamPlanRequest, signal: AbortSignal,
+  ): Promise<StreamPlanResult> => {
+    const token = sessionTokenRef.current;
+    const scope = streamScopeRef.current;
+    const cfg = configRef.current;
+    const valid = () => !signal.aborted && !unmountedRef.current && token !== null &&
+      token === sessionTokenRef.current && request.scope.streamKey === streamScopeRef.current?.streamKey &&
+      request.scope.generation === streamScopeRef.current?.generation &&
+      cfg.endpoints.sessionUrl === configRef.current.endpoints.sessionUrl;
+    if (!scope || !valid() || sessionAudienceRef.current !== cfg.endpoints.sessionUrl) return { kind: 'cancelled' };
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    activeAbortControllersRef.current.add(controller);
+    const timeout = window.setTimeout(abort, cfg.httpTimeoutMs);
+    try {
+      const response = await fetch(cfg.endpoints.httpUrl.replace(/stream-chunk$/, 'stream-plan'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        body: JSON.stringify({ session_id: token, stream_generation: request.scope.generation,
+          cue_index: request.clause.cue_index, fps: request.fps }),
+        signal: controller.signal,
+      });
+      const data = await readBoundedStreamPlanResponse(response);
+      if (!valid()) return { kind: 'cancelled' };
+      if (!response.ok) {
+        const code = isPlainRecord(data) && isPlainRecord(data.detail) ? data.detail.code : undefined;
+        return { kind: 'unavailable', reason: `Captured preview unavailable (HTTP ${response.status}); captions only.`,
+          retryable: response.status === 429 || response.status >= 500 || (response.status === 409 && code === 'session_busy') };
+      }
+      if (!isPlainRecord(data) || data.stream_generation !== request.scope.generation ||
+          data.cue_index !== request.clause.cue_index || data.cue_id !== request.clause.cue_id ||
+          data.source_text !== request.clause.source_text || data.english_text !== request.clause.english_text ||
+          !isStringArray(data.warnings)) {
+        return { kind: 'unavailable', reason: 'Preview response did not match the authoritative cue; captions only.', retryable: false };
+      }
+      if (data.render_status === 'text_only' && data.plan === null) return { kind: 'text_only', warnings: data.warnings };
+      if (data.render_status === 'captured_preview' && isPlainRecord(data.plan)) {
+        return { kind: 'captured_preview', plan: data.plan, warnings: data.warnings };
+      }
+      return { kind: 'unavailable', reason: 'Unsupported preview response; captions only.', retryable: false };
+    } catch {
+      return valid() ? { kind: 'unavailable', reason: 'Captured preview request failed; captions only.', retryable: true }
+        : { kind: 'cancelled' };
+    } finally {
+      signal.removeEventListener('abort', abort);
+      activeAbortControllersRef.current.delete(controller);
+      window.clearTimeout(timeout);
+    }
+  }, []);
 
   const pendingText = useMemo(
     () => combinePendingText(serverPendingText, interimText),
@@ -1116,5 +1208,6 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     reset,
     startMic,
     stopMic,
+    requestStreamPlan,
   };
 }

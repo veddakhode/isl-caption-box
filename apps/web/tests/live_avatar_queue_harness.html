@@ -1,0 +1,30 @@
+<!doctype html>
+<html><meta charset="utf-8"><title>Ordered avatar queue regression harness</title><div id="root"></div>
+<script type="module">
+import React, { useRef } from 'react';
+import { createRoot } from 'react-dom/client';
+import { useLiveStream } from '../src/useLiveStream.ts';
+import { LiveAvatarQueue } from '../src/liveAvatarQueue.ts';
+import { parseCaptionPlan } from '../src/planValidation.ts';
+function Harness() {
+  const streamRef=useRef(null);
+  const queueRef=useRef(null);
+  if (!queueRef.current) {
+    queueRef.current=new LiveAvatarQueue({
+      fetchPlan:(request,signal)=>streamRef.current.requestStreamPlan(request,signal),
+      validatePlan:parseCaptionPlan,
+      fps:15,
+    });
+    queueRef.current.setEnabled(true);
+  }
+  const queue=queueRef.current;
+  const stream=useLiveStream({preferNeural:false,maxBufferSec:.25,httpTimeoutMs:5000,
+    onStreamEvent:event=>{window.events.push(event);queue.accept(event);}});
+  streamRef.current=stream;
+  window.live=stream;
+  window.queue=queue;
+  return React.createElement('div',null,stream.pendingText);
+}
+window.events=[];
+createRoot(document.getElementById('root')).render(React.createElement(Harness));
+</script></html>
