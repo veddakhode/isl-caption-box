@@ -229,6 +229,7 @@ class HolisticSample:
     # Optional metadata for diagnostics:
     metadata: dict[str, Any] = field(default_factory=dict)
     timestamps_sec: Any | None = None
+    landmark_masks: dict[SemanticPart, Any] | None = None  # (T, N_part) observed points
 
     @property
     def num_frames(self) -> int:
@@ -261,76 +262,66 @@ def concat_holistic_parts(parts: Mapping[SemanticPart, Any]) -> Any:
 
 
 def normalize_holistic_parts(
-    body_xyz: Any,
-    left_hand_xyz: Any,
-    right_hand_xyz: Any,
-    face_xyz: Any,
-    *,
-    eps: float = 1e-4,
-) -> tuple[dict[SemanticPart, Any], dict[SemanticPart, Any]]:
-    """Shoulder-center and scale-normalize `(T, N, 3)` MediaPipe Holistic parts.
+    body_xyz: Any, left_hand_xyz: Any, right_hand_xyz: Any, face_xyz: Any, *,
+    eps: float = 1e-4, landmark_masks: Mapping[SemanticPart, Any] | None = None,
+    return_landmark_masks: bool = False,
+) -> Any:
+    """Clip-level shoulder normalization without inventing missing coordinates.
 
-    Body, left hand, right hand, and face are normalized into a torso-relative frame
-    centered on the mid-shoulder midpoint and scaled by median shoulder width.
-    Returns `(parts_flat, part_masks)` where each part array is `(T, N*3)` float32
-    and each mask is `(T,)` bool (True when finite & non-zero).
+    Explicit observation masks or a fourth confidence channel are authoritative
+    (finite confidence > 0). A bare xyz array has no such evidence: all-zero
+    triples are conservatively treated as missing. Valid explicit origin points
+    are retained. Both shoulders must be observed and nondegenerate in at least
+    one frame; no fallback origin/scale is fabricated.
     """
     np = _require_numpy()
-
-    def _clean(arr: Any, expected_n: int) -> tuple[Any, Any]:
-        a = np.asarray(arr, dtype=np.float32)
-        if a.ndim != 3 or a.shape[1] != expected_n or a.shape[2] < POSE_COORDS:
-            raise ValueError(f"Expected (T, {expected_n}, >=3) array, got shape {a.shape}.")
-        xyz = a[:, :, :POSE_COORDS]
-        finite = np.isfinite(xyz).all(axis=(1, 2))
-        nonzero = np.linalg.norm(xyz, axis=-1).sum(axis=-1) > eps
-        mask = finite & nonzero
-        safe = np.where(np.isfinite(xyz), xyz, 0.0).astype(np.float32)
-        return safe, mask
-
-    body, body_mask = _clean(body_xyz, PART_LANDMARK_COUNTS["body"])
-    lh, lh_mask = _clean(left_hand_xyz, PART_LANDMARK_COUNTS["left_hand"])
-    rh, rh_mask = _clean(right_hand_xyz, PART_LANDMARK_COUNTS["right_hand"])
-    face, face_mask = _clean(face_xyz, PART_LANDMARK_COUNTS["face"])
-
-    T = body.shape[0]
-    if lh.shape[0] != T or rh.shape[0] != T or face.shape[0] != T:
-        raise ValueError("All four Holistic components must share the same frame count T.")
-
-    # Compute mid-shoulder origin and median shoulder width across valid body frames.
-    if body_mask.any():
-        ls = body[body_mask, MP_LEFT_SHOULDER, :]
-        rs = body[body_mask, MP_RIGHT_SHOULDER, :]
-        origin = np.median(0.5 * (ls + rs), axis=0)
-        widths = np.linalg.norm(ls - rs, axis=-1)
-        valid_widths = widths[widths > eps]
-        scale = float(np.median(valid_widths)) if valid_widths.size > 0 else 1.0
-    else:
-        origin = np.zeros(3, dtype=np.float32)
-        scale = 1.0
-    scale = max(scale, eps)
-
-    def _norm(xyz: Any, mask: Any) -> Any:
-        normed = (xyz - origin[None, None, :]) / scale
-        normed[~mask] = 0.0
-        return normed.reshape(T, xyz.shape[1] * POSE_COORDS).astype(np.float32)
-
-    parts: dict[SemanticPart, Any] = {
-        "body": _norm(body, body_mask),
-        "left_hand": _norm(lh, lh_mask),
-        "right_hand": _norm(rh, rh_mask),
-        "face": _norm(face, face_mask),
-    }
-    masks: dict[SemanticPart, Any] = {
-        "body": body_mask.astype(bool),
-        "left_hand": lh_mask.astype(bool),
-        "right_hand": rh_mask.astype(bool),
-        "face": face_mask.astype(bool),
-    }
-    return parts, masks
+    arrays = dict(zip(PART_ORDER, (body_xyz, left_hand_xyz, right_hand_xyz, face_xyz)))
+    clean, points = {}, {}
+    T = None
+    for p, arr in arrays.items():
+        n = PART_LANDMARK_COUNTS[p]
+        a = np.ma.asarray(arr, dtype=np.float32).filled(np.nan)
+        if a.ndim != 3 or a.shape[1] != n or a.shape[2] not in (3, 4):
+            raise ValueError(f"Expected (T, {n}, 3|4) array, got {a.shape}.")
+        if T is None:
+            T = a.shape[0]
+        if a.shape[0] != T:
+            raise ValueError("All four Holistic components must share frame count T.")
+        xyz = a[:, :, :3].astype(np.float64)
+        valid = np.isfinite(xyz).all(axis=-1)
+        if landmark_masks is not None:
+            explicit = np.asarray(landmark_masks[p], dtype=bool)
+            if explicit.shape != valid.shape:
+                raise ValueError(f"Invalid landmark mask shape for {p}.")
+            valid &= explicit
+        elif a.shape[2] == 3:
+            valid &= (xyz != 0).any(axis=-1)
+        if a.shape[2] == 4:
+            confidence = a[:, :, 3]
+            valid &= np.isfinite(confidence) & (confidence > 0)
+        clean[p] = np.where(valid[..., None], xyz, 0.)
+        points[p] = valid
+    if not any(valid.any() for valid in points.values()):
+        raise ValueError("Pose clip has no tracked landmarks.")
+    body = clean["body"]
+    ls, rs = body[:, MP_LEFT_SHOULDER], body[:, MP_RIGHT_SHOULDER]
+    widths = np.linalg.norm(ls - rs, axis=-1)
+    anchor = points["body"][:, MP_LEFT_SHOULDER] & points["body"][:, MP_RIGHT_SHOULDER] & (widths > eps)
+    if not anchor.any():
+        raise ValueError("Pose clip has no valid nondegenerate shoulder anchor.")
+    origin = np.median((ls[anchor] + rs[anchor]) * .5, axis=0)
+    scale = float(np.median(widths[anchor]))
+    parts = {}
+    for p in PART_ORDER:
+        norm = (clean[p] - origin[None, None, :]) / scale
+        points[p] &= np.isfinite(norm).all(axis=-1) & (np.abs(norm) <= np.finfo(np.float32).max).all(axis=-1)
+        norm[~points[p]] = 0.
+        parts[p] = norm.reshape(T, PART_DIMS[p]).astype(np.float32)
+    masks = {p: points[p].any(axis=-1) for p in PART_ORDER}
+    return (parts, masks, points) if return_landmark_masks else (parts, masks)
 
 
-def load_pose_binary_parts(pose_path: str | Path) -> tuple[float, dict[SemanticPart, Any], dict[SemanticPart, Any]]:
+def load_pose_binary_parts(pose_path: str | Path, *, return_landmark_masks: bool = False) -> Any:
     """Read a binary `.pose` file into normalized semantic parts and masks."""
     np = _require_numpy()
     Pose = _require_pose_format()
@@ -339,9 +330,9 @@ def load_pose_binary_parts(pose_path: str | Path) -> tuple[float, dict[SemanticP
     with path.open("rb") as fh:
         pose_obj = Pose.read(fh.read())
 
-    data = np.asarray(pose_obj.body.data, dtype=np.float32)  # (T, P, L, C)
-    conf = np.asarray(pose_obj.body.confidence, dtype=np.float32)  # (T, P, L)
-    if data.ndim != 4 or data.shape[0] == 0:
+    data = np.ma.asarray(pose_obj.body.data, dtype=np.float32).filled(np.nan)  # (T, P, L, C)
+    conf = np.ma.asarray(pose_obj.body.confidence, dtype=np.float32).filled(np.nan)  # (T, P, L)
+    if data.ndim != 4 or data.shape[0] == 0 or data.shape[1] != 1 or data.shape[-1] < 3 or conf.shape != data.shape[:3]:
         raise ValueError(f"Empty or malformed `.pose` array in {path}: shape={data.shape}")
     T = int(data.shape[0])
     fps = float(getattr(pose_obj.body, "fps", 30.0) or 30.0)
@@ -350,18 +341,25 @@ def load_pose_binary_parts(pose_path: str | Path) -> tuple[float, dict[SemanticP
     cursor = 0
     for comp in pose_obj.header.components:
         length = len(comp.points)
-        offsets[comp.name.upper()] = (cursor, cursor + length)
+        component_name = comp.name.upper()
+        if component_name in offsets:
+            raise ValueError(f"Duplicate binary pose component {component_name!r}.")
+        offsets[component_name] = (cursor, cursor + length)
         cursor += length
 
+    if cursor != data.shape[2]:
+        raise ValueError("Binary pose header point count does not match body data.")
+
     def _extract(match_tokens: tuple[str, ...], expected_n: int) -> Any:
-        out = np.zeros((T, expected_n, POSE_COORDS), dtype=np.float32)
+        out = np.full((T, expected_n, 4), np.nan, dtype=np.float32)
         for name, (start, end) in offsets.items():
-            if all(tok in name for tok in match_tokens):
+            # World coordinates cannot share image-space hand/face normalization.
+            if "WORLD" not in name and all(tok in name for tok in match_tokens):
                 take = min(expected_n, end - start)
                 coords = data[:, 0, start : start + take, :POSE_COORDS]
                 c_vals = conf[:, 0, start : start + take]
-                valid = np.isfinite(coords).all(axis=-1) & (c_vals > 0.0)
-                out[:, :take, :] = np.where(valid[..., None], coords, 0.0)
+                out[:, :take, :3] = coords
+                out[:, :take, 3] = c_vals
                 return out
         return out
 
@@ -370,11 +368,11 @@ def load_pose_binary_parts(pose_path: str | Path) -> tuple[float, dict[SemanticP
     rh_xyz = _extract(("RIGHT", "HAND"), PART_LANDMARK_COUNTS["right_hand"])
     face_xyz = _extract(("FACE",), PART_LANDMARK_COUNTS["face"])
 
-    parts, masks = normalize_holistic_parts(body_xyz, lh_xyz, rh_xyz, face_xyz)
-    return fps, parts, masks
+    normalized = normalize_holistic_parts(body_xyz, lh_xyz, rh_xyz, face_xyz, return_landmark_masks=return_landmark_masks)
+    return (fps, *normalized)
 
 
-def load_preview_json_parts(preview_path: str | Path) -> tuple[float, dict[SemanticPart, Any], dict[SemanticPart, Any]]:
+def load_preview_json_parts(preview_path: str | Path, *, return_landmark_masks: bool = False) -> Any:
     """Read a `.preview.json` snippet generated by `scripts/import_include_poses.py`."""
     np = _require_numpy()
     raw = json.loads(Path(preview_path).read_text(encoding="utf-8"))
@@ -384,10 +382,10 @@ def load_preview_json_parts(preview_path: str | Path) -> tuple[float, dict[Seman
         raise ValueError(f"Preview JSON has no sampled_frames: {preview_path}")
 
     T = len(frames)
-    body_xyz = np.zeros((T, PART_LANDMARK_COUNTS["body"], POSE_COORDS), dtype=np.float32)
-    lh_xyz = np.zeros((T, PART_LANDMARK_COUNTS["left_hand"], POSE_COORDS), dtype=np.float32)
-    rh_xyz = np.zeros((T, PART_LANDMARK_COUNTS["right_hand"], POSE_COORDS), dtype=np.float32)
-    face_xyz = np.zeros((T, PART_LANDMARK_COUNTS["face"], POSE_COORDS), dtype=np.float32)
+    body_xyz = np.full((T, PART_LANDMARK_COUNTS["body"], POSE_COORDS), np.nan, dtype=np.float32)
+    lh_xyz = np.full((T, PART_LANDMARK_COUNTS["left_hand"], POSE_COORDS), np.nan, dtype=np.float32)
+    rh_xyz = np.full((T, PART_LANDMARK_COUNTS["right_hand"], POSE_COORDS), np.nan, dtype=np.float32)
+    face_xyz = np.full((T, PART_LANDMARK_COUNTS["face"], POSE_COORDS), np.nan, dtype=np.float32)
 
     for t, fr in enumerate(frames):
         ub = fr.get("upper_body_landmarks") or {}
@@ -402,22 +400,24 @@ def load_preview_json_parts(preview_path: str | Path) -> tuple[float, dict[Seman
                     if isinstance(pt, (list, tuple)) and len(pt) >= 3:
                         dst[t, i] = [float(pt[0]), float(pt[1]), float(pt[2])]
 
-    parts, masks = normalize_holistic_parts(body_xyz, lh_xyz, rh_xyz, face_xyz)
-    return fps, parts, masks
+    observed = {p: np.isfinite(a).all(axis=-1) for p, a in zip(PART_ORDER, (body_xyz, lh_xyz, rh_xyz, face_xyz))}
+    normalized = normalize_holistic_parts(body_xyz, lh_xyz, rh_xyz, face_xyz, landmark_masks=observed, return_landmark_masks=return_landmark_masks)
+    return (fps, *normalized)
 
 
 def split_543_array_to_parts(
     landmarks_543: Any,
     *,
     component_order: Sequence[str] = ("body", "face", "left_hand", "right_hand"),
-) -> tuple[dict[SemanticPart, Any], dict[SemanticPart, Any]]:
+    return_landmark_masks: bool = False,
+) -> Any:
     """Split a `(T, 543, 3|4)` MediaPipe Holistic array into normalized semantic parts.
 
     `component_order` defaults to MediaPipe Holistic / `pose-format` ordering:
     33 pose + 468 face + 21 left_hand + 21 right_hand = 543.
     """
     np = _require_numpy()
-    arr = np.asarray(landmarks_543, dtype=np.float32)
+    arr = np.ma.asarray(landmarks_543, dtype=np.float32).filled(np.nan)
     if arr.ndim == 2 and arr.shape[1] == FEATURE_DIM_TOTAL:
         arr = arr.reshape(arr.shape[0], TOTAL_LANDMARKS, POSE_COORDS)
     if arr.ndim != 3 or arr.shape[1] != TOTAL_LANDMARKS or arr.shape[2] < POSE_COORDS:
@@ -425,6 +425,8 @@ def split_543_array_to_parts(
             f"Expected (T, {TOTAL_LANDMARKS}, >=3) or (T, {FEATURE_DIM_TOTAL}), got {arr.shape}."
         )
 
+    if len(component_order) != len(PART_ORDER) or set(str(n).strip().lower() for n in component_order) != set(PART_ORDER):
+        raise ValueError("Component order must contain each semantic part exactly once.")
     slices: dict[str, Any] = {}
     cursor = 0
     for name in component_order:
@@ -432,7 +434,7 @@ def split_543_array_to_parts(
         if key not in PART_LANDMARK_COUNTS:
             raise ValueError(f"Unknown Holistic component {name!r}; expected one of {PART_ORDER}.")
         count = PART_LANDMARK_COUNTS[key]  # type: ignore[index]
-        slices[key] = arr[:, cursor : cursor + count, :POSE_COORDS]
+        slices[key] = arr[:, cursor : cursor + count, :]
         cursor += count
     if cursor != TOTAL_LANDMARKS:
         raise ValueError(f"Component order covers {cursor} landmarks, expected {TOTAL_LANDMARKS}.")
@@ -442,10 +444,11 @@ def split_543_array_to_parts(
         slices["left_hand"],
         slices["right_hand"],
         slices["face"],
+        return_landmark_masks=return_landmark_masks,
     )
 
 
-def _clip_frames(parts: dict, masks: dict, max_frames: int | None) -> int:
+def _clip_frames(parts: dict, masks: dict, max_frames: int | None, landmark_masks: dict | None = None) -> int:
     """Crop only. Padding belongs to collation and is never a real frame."""
     original = int(parts["body"].shape[0])
     if original == 0:
@@ -456,6 +459,8 @@ def _clip_frames(parts: dict, masks: dict, max_frames: int | None) -> int:
     for p in PART_ORDER:
         parts[p] = parts[p][:length]
         masks[p] = masks[p][:length]
+        if landmark_masks is not None:
+            landmark_masks[p] = landmark_masks[p][:length]
     if not any(mask.any() for mask in masks.values()):
         raise ValueError("Pose clip has no tracked landmarks in its retained frames.")
     return original
@@ -546,12 +551,12 @@ class LexiconManifestDataset:
         rec = self.items[idx]
         path: Path = rec["path"]
         if path.suffix.lower() == ".pose":
-            fps, parts, masks = load_pose_binary_parts(path)
+            fps, parts, masks, landmarks = load_pose_binary_parts(path, return_landmark_masks=True)
         else:
-            fps, parts, masks = load_preview_json_parts(path)
+            fps, parts, masks, landmarks = load_preview_json_parts(path, return_landmark_masks=True)
 
         frames = None if path.suffix.lower() == ".pose" else json.loads(path.read_text(encoding="utf-8"))["sampled_frames"]
-        original = _clip_frames(parts, masks, self.max_frames)
+        original = _clip_frames(parts, masks, self.max_frames, landmarks)
         timestamps = _timestamps(fps, original, frames)[:parts["body"].shape[0]]
 
         gloss_tokens = [rec["gloss"]]
@@ -570,6 +575,7 @@ class LexiconManifestDataset:
             part_masks=masks,
             metadata={"source_path": path.as_posix(), "source_sample_count": original},
             timestamps_sec=timestamps,
+            landmark_masks=landmarks,
         )
 
 
@@ -700,8 +706,8 @@ class GloslISLTarShardDataset:
         else:
             arr = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
 
-        parts, masks = split_543_array_to_parts(arr, component_order=self.component_order)
-        original = _clip_frames(parts, masks, self.max_frames)
+        parts, masks, landmarks = split_543_array_to_parts(arr, component_order=self.component_order, return_landmark_masks=True)
+        original = _clip_frames(parts, masks, self.max_frames, landmarks)
         fps = float(meta.get("fps") or 30.0)
         timestamps = _timestamps(fps, original)[:parts["body"].shape[0]]
 
@@ -735,6 +741,7 @@ class GloslISLTarShardDataset:
             part_masks=masks,
             metadata={"shard": tar_path.name, "member": member_name, "source_sample_count": original},
             timestamps_sec=timestamps,
+            landmark_masks=landmarks,
         )
 
 
@@ -773,6 +780,7 @@ def collate_holistic_batch(
     part_masks_out = {
         p: torch.zeros((B, T_max), dtype=torch.bool) for p in PART_ORDER
     }
+    landmark_masks_out = {p: torch.zeros((B, T_max, PART_LANDMARK_COUNTS[p]), dtype=torch.bool) for p in PART_ORDER}
     frame_mask = torch.zeros((B, T_max), dtype=torch.bool)
     gloss_ids = torch.full((B, L_max), pad_gloss_id, dtype=torch.long)
     gloss_mask = torch.zeros((B, L_max), dtype=torch.bool)
@@ -792,7 +800,15 @@ def collate_holistic_batch(
         timestamps[i, :T] = times
         for p in PART_ORDER:
             parts_out[p][i, :T] = torch.from_numpy(s.parts[p])
-            part_masks_out[p][i, :T] = torch.from_numpy(s.part_masks[p])
+            frame_valid = torch.from_numpy(s.part_masks[p]).bool()
+            point_valid = (frame_valid[:, None].expand(-1, PART_LANDMARK_COUNTS[p]) if s.landmark_masks is None
+                           else torch.from_numpy(s.landmark_masks[p]).bool())
+            if point_valid.shape != (T, PART_LANDMARK_COUNTS[p]):
+                raise ValueError("Invalid sample landmark mask shape.")
+            point_valid = point_valid & frame_valid[:, None] & torch.isfinite(parts_out[p][i, :T].reshape(T, PART_LANDMARK_COUNTS[p], 3)).all(dim=-1)
+            landmark_masks_out[p][i, :T] = point_valid
+            part_masks_out[p][i, :T] = point_valid.any(dim=-1)
+            parts_out[p][i, :T].masked_fill_(~point_valid.repeat_interleave(POSE_COORDS, dim=-1), 0.)
         L = len(s.gloss_ids)
         gloss_ids[i, :L] = torch.tensor(s.gloss_ids, dtype=torch.long)
         gloss_mask[i, :L] = True
@@ -804,6 +820,7 @@ def collate_holistic_batch(
         "pose_tensor": torch.cat([parts_out[p] for p in PART_ORDER], dim=-1),
         "frame_mask": frame_mask,
         "part_masks": part_masks_out,
+        "landmark_masks": landmark_masks_out,
         "gloss_ids": gloss_ids,
         "gloss_mask": gloss_mask,
         "nmm_ids": nmm_ids,

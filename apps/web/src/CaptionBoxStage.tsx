@@ -19,6 +19,7 @@ import type { VRMHumanBoneName } from '@pixiv/three-vrm';
 import {
   applyPoseToRig,
   createNeutralPose,
+  resolveWristRotation,
   type HumanoidRigAdapter,
 } from './retarget.ts';
 import {
@@ -92,17 +93,17 @@ function interpolatePose(a: PoseData, b: PoseData, alpha: number): PoseData {
       head: lerpVec3(a.upper_body.head, b.upper_body.head, alpha),
       left_shoulder: lerpVec3(a.upper_body.left_shoulder, b.upper_body.left_shoulder, alpha),
       left_elbow: lerpVec3(a.upper_body.left_elbow, b.upper_body.left_elbow, alpha),
-      left_wrist: lerpVec3(a.upper_body.left_wrist, b.upper_body.left_wrist, alpha),
+      left_wrist: lerpVec3(resolveWristRotation(a.upper_body.left_wrist, a.left_wrist_rot), resolveWristRotation(b.upper_body.left_wrist, b.left_wrist_rot), alpha),
       right_shoulder: lerpVec3(a.upper_body.right_shoulder, b.upper_body.right_shoulder, alpha),
       right_elbow: lerpVec3(a.upper_body.right_elbow, b.upper_body.right_elbow, alpha),
-      right_wrist: lerpVec3(a.upper_body.right_wrist, b.upper_body.right_wrist, alpha),
+      right_wrist: lerpVec3(resolveWristRotation(a.upper_body.right_wrist, a.right_wrist_rot), resolveWristRotation(b.upper_body.right_wrist, b.right_wrist_rot), alpha),
     },
     left_hand_curls: lerpCurls(a.left_hand_curls, b.left_hand_curls, alpha),
     right_hand_curls: lerpCurls(a.right_hand_curls, b.right_hand_curls, alpha),
     left_hand_spread: lerp(a.left_hand_spread, b.left_hand_spread, alpha),
     right_hand_spread: lerp(a.right_hand_spread, b.right_hand_spread, alpha),
-    left_wrist_rot: lerpVec3(a.left_wrist_rot, b.left_wrist_rot, alpha),
-    right_wrist_rot: lerpVec3(a.right_wrist_rot, b.right_wrist_rot, alpha),
+    left_wrist_rot: [0, 0, 0],
+    right_wrist_rot: [0, 0, 0],
     face: {
       brow_raise: lerp(a.face.brow_raise, b.face.brow_raise, alpha),
       brow_furrow: lerp(a.face.brow_furrow, b.face.brow_furrow, alpha),

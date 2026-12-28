@@ -149,9 +149,10 @@ def test_mediapipe_retarget_open_vs_curled_hands_and_pose_state() -> None:
     # Right arm is raised forward with elbow flexed sharply (negative X in lexicon convention).
     assert roundtrip.upper_body["right_shoulder"][0] > 0.8
     assert roundtrip.upper_body["right_elbow"][0] < -1.0
-    # Wrist rotations mirror upper_body wrist vectors.
-    assert roundtrip.left_wrist_rot == roundtrip.upper_body["left_wrist"]
-    assert roundtrip.right_wrist_rot == roundtrip.upper_body["right_wrist"]
+    # Wrist angles are stored once in upper_body; the extra offset is zero.
+    assert roundtrip.left_wrist_rot == [0.0, 0.0, 0.0]
+    assert roundtrip.right_wrist_rot == [0.0, 0.0, 0.0]
+    assert any(roundtrip.upper_body["right_wrist"])
 
     # Finger curls distinguish open (<0.25) vs curled (>0.65) across all 5 digits.
     assert all(c < 0.25 for c in roundtrip.left_hand_curls), roundtrip.left_hand_curls
@@ -405,3 +406,17 @@ def test_upgraded_api_endpoints_if_fastapi_installed() -> None:
         json={"session_id": ext_a, "text": "hi", "source_lang": "xx_Invalid"},
     )
     assert s_bad.status_code == 400
+
+
+def test_wrist_interpolation_preserves_legacy_and_distinct_orientation():
+    from isl_caption.lexicon import _make_pose, _lerp_pose_internal
+    from isl_caption.pose_io import lerp_pose
+    from isl_caption.schema import resolve_wrist_rotation
+    a = _make_pose(l_wr=(.4,0,0)); a.left_wrist_rot=[.4,0,0]  # old mirrored file
+    b = _make_pose(l_wr=(.2,0,0),l_wrist_rot=(.1,0,0))
+    assert resolve_wrist_rotation(a.upper_body['left_wrist'],a.left_wrist_rot)==[.4,0,0]
+    assert b.upper_body['left_wrist']==pytest.approx([.3,0,0]) and b.left_wrist_rot==[0,0,0]
+    for interpolate in (lerp_pose,_lerp_pose_internal):
+        mid=interpolate(a,b,.5)
+        assert mid.upper_body['left_wrist']==pytest.approx([.35,0,0])
+        assert mid.left_wrist_rot==[0,0,0]

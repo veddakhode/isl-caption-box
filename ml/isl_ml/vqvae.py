@@ -460,16 +460,35 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
                 return F.l1_loss(pred, target, reduction="none")
             return F.smooth_l1_loss(pred, target, beta=0.1, reduction="none")
 
+        def _observed_inputs(self, p: SemanticPart, x: Any, frame: Any | None, landmarks: Any | None, lengths: Any | None) -> tuple[Any, Any | None, Any | None]:
+            if lengths is not None:
+                within = torch.arange(x.shape[1], device=x.device)[None, :] < lengths[:, None]
+                frame = within if frame is None else frame.bool() & within
+            if landmarks is None:
+                return (x if frame is None else x.masked_fill(~frame.unsqueeze(-1), 0.), frame, None)
+            points = landmarks.bool()
+            if x.shape[-1] % 3 or points.shape != (*x.shape[:2], x.shape[-1] // 3):
+                raise ValueError(f"Invalid landmark mask shape for {p}.")
+            points = points & torch.isfinite(x.reshape(*points.shape, 3)).all(dim=-1)
+            if frame is not None:
+                points = points & frame.bool().unsqueeze(-1)
+            coords = points.repeat_interleave(3, dim=-1)
+            return x.masked_fill(~coords, 0.), points.any(dim=-1), coords
+
         @torch.no_grad()
         def encode_with_masks(self, part_inputs: Mapping[SemanticPart, Any], part_masks: Mapping[SemanticPart, Any] | None = None,
-                              lengths: Any | None = None) -> tuple[dict[SemanticPart, Any], dict[SemanticPart, Any]]:
-            encoded = {p: self.parts[p].encode(part_inputs[p], None if part_masks is None else part_masks.get(p), lengths) for p in PART_ORDER}
+                              lengths: Any | None = None, landmark_masks: Mapping[SemanticPart, Any] | None = None) -> tuple[dict[SemanticPart, Any], dict[SemanticPart, Any]]:
+            encoded = {}
+            for p in PART_ORDER:
+                x, mask, _ = self._observed_inputs(p, part_inputs[p], None if part_masks is None else part_masks.get(p),
+                                                   None if landmark_masks is None else landmark_masks[p], lengths)
+                encoded[p] = self.parts[p].encode(x, mask, lengths)
             return ({p: encoded[p][0] for p in PART_ORDER}, {p: encoded[p][2] for p in PART_ORDER})
 
         @torch.no_grad()
         def encode(self, part_inputs: Mapping[SemanticPart, Any], part_masks: Mapping[SemanticPart, Any] | None = None,
-                   lengths: Any | None = None) -> dict[SemanticPart, Any]:
-            tokens, masks = self.encode_with_masks(part_inputs, part_masks, lengths)
+                   lengths: Any | None = None, landmark_masks: Mapping[SemanticPart, Any] | None = None) -> dict[SemanticPart, Any]:
+            tokens, masks = self.encode_with_masks(part_inputs, part_masks, lengths, landmark_masks)
             return {p: tokens[p].masked_fill(~masks[p], -1) for p in PART_ORDER}
 
         @torch.no_grad()
@@ -488,6 +507,7 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             part_inputs: Mapping[SemanticPart, Any],
             part_masks: Mapping[SemanticPart, Any] | None = None,
             lengths: Any | None = None,
+            landmark_masks: Mapping[SemanticPart, Any] | None = None,
         ) -> dict[str, Any]:
             recons: dict[SemanticPart, Any] = {}
             indices: dict[SemanticPart, Any] = {}
@@ -496,32 +516,28 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
 
             total_loss = None
             for p in PART_ORDER:
-                x = part_inputs[p]
-                mask = None if part_masks is None else part_masks.get(p)
-                if lengths is not None:
-                    frame_mask = torch.arange(x.shape[1], device=x.device)[None, :] < lengths[:, None]
-                    mask = frame_mask if mask is None else mask.bool() & frame_mask
+                x, mask, coords = self._observed_inputs(p, part_inputs[p], None if part_masks is None else part_masks.get(p),
+                                                        None if landmark_masks is None else landmark_masks[p], lengths)
                 out = self.parts[p](x, mask=mask, lengths=lengths)
                 recon = out["recon"]
                 recons[p] = recon
                 indices[p] = out["indices"]
                 perplexities[p] = out["perplexity"]
 
-                if mask is not None:
-                    x = x.masked_fill(~mask.unsqueeze(-1), 0.0)
-                err = self._recon_criterion(recon, x).mean(dim=-1)  # (B, T)
-                if mask is not None:
-                    w = mask.float()
-                    recon_loss = (err * w).sum() / w.sum().clamp_min(1.0)
+                err = self._recon_criterion(recon, x)
+                # Each observed coordinate contributes exactly once; absent points
+                # and their velocities are never reconstruction targets.
+                weights = coords if coords is not None else (mask.unsqueeze(-1).expand_as(err) if mask is not None else None)
+                if weights is not None:
+                    w = weights.float()
+                    recon_loss = (err.float() * w).sum() / w.sum().clamp_min(1.0)
                 else:
                     recon_loss = err.mean()
-
-                # Temporal velocity smoothness term to prevent frame jitter.
                 if x.shape[1] > 1:
-                    v_err = self._recon_criterion(recon[:, 1:] - recon[:, :-1], x[:, 1:] - x[:, :-1]).mean(dim=-1)
-                    if mask is not None:
-                        vw = (mask[:, 1:] & mask[:, :-1]).float()
-                        vel_loss = (v_err * vw).sum() / vw.sum().clamp_min(1.0)
+                    v_err = self._recon_criterion(recon[:, 1:] - recon[:, :-1], x[:, 1:] - x[:, :-1])
+                    if weights is not None:
+                        vw = (weights[:, 1:] & weights[:, :-1]).float()
+                        vel_loss = (v_err.float() * vw).sum() / vw.sum().clamp_min(1.0)
                     else:
                         vel_loss = v_err.mean()
                 else:

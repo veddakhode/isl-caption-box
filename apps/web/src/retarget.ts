@@ -558,6 +558,14 @@ const BASE_RIGHT_LOWER_ARM = makeYXZ(0.1, 1.32, -0.12, new THREE.Quaternion());
 const BASE_LEFT_HAND = makeYXZ(0.45, -0.12, -0.05, new THREE.Quaternion());
 const BASE_RIGHT_HAND = makeYXZ(0.45, 0.12, 0.05, new THREE.Quaternion());
 
+/** Legacy v1 producers mirrored the same wrist rotation into both fields.
+ * Resolve an exact mirror once; distinct fields remain additive in XYZ space.
+ */
+export function resolveWristRotation(base: Vec3, extra: Vec3): Vec3 {
+  return base.every((v, i) => v === extra[i]) ? [...base] as Vec3
+    : [base[0] + extra[0], base[1] + extra[1], base[2] + extra[2]];
+}
+
 /**
  * Main retarget entry point. Applies one PoseData frame to a normalized VRM or
  * built-in articulated signer rig.
@@ -613,16 +621,8 @@ export function applyPoseToRig(
   applyBoneWithBase(rig, 'leftLowerArm', BASE_LEFT_LOWER_ARM, lElbowDelta, alpha);
   applyBoneWithBase(rig, 'rightLowerArm', BASE_RIGHT_LOWER_ARM, rElbowDelta, alpha);
 
-  const lWrist: Vec3 = [
-    ub.left_wrist[0] + pose.left_wrist_rot[0],
-    ub.left_wrist[1] + pose.left_wrist_rot[1],
-    ub.left_wrist[2] + pose.left_wrist_rot[2],
-  ];
-  const rWrist: Vec3 = [
-    ub.right_wrist[0] + pose.right_wrist_rot[0],
-    ub.right_wrist[1] + pose.right_wrist_rot[1],
-    ub.right_wrist[2] + pose.right_wrist_rot[2],
-  ];
+  const lWrist = resolveWristRotation(ub.left_wrist, pose.left_wrist_rot);
+  const rWrist = resolveWristRotation(ub.right_wrist, pose.right_wrist_rot);
   applyBoneWithBase(rig, 'leftHand', BASE_LEFT_HAND, lWrist, alpha);
   applyBoneWithBase(rig, 'rightHand', BASE_RIGHT_HAND, rWrist, alpha);
 

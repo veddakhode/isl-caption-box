@@ -509,8 +509,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     vq_payload = torch.load(vq_ckpt_path, map_location=device, weights_only=True)
-    if vq_payload.get("temporal_contract") != "true_frames_masked_v1" and not getattr(args, "allow_legacy_vqvae", False):
-        raise ValueError("Legacy VQ-VAE uses old padding/mask semantics; retrain Stage 1 or explicitly pass --allow-legacy-vqvae for experimental comparison.")
+    if (vq_payload.get("temporal_contract") != "true_frames_masked_v1" or vq_payload.get("landmark_contract") != "observed_points_v1") and not getattr(args, "allow_legacy_vqvae", False):
+        raise ValueError("Legacy VQ-VAE uses old padding or landmark-mask semantics; retrain Stage 1 or explicitly pass --allow-legacy-vqvae for experimental comparison.")
     vq_cfg = VQVAEConfig.from_dict(vq_payload["config"])
     vqvae = build_disentangled_vqvae(vq_cfg).to(device)
     vqvae.load_state_dict(vq_payload["state_dict"])
@@ -573,7 +573,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
             lengths_l = (lengths + vq_cfg.temporal_downsample - 1) // vq_cfg.temporal_downsample
 
             with torch.no_grad():
-                target_tokens, target_masks = vqvae.encode_with_masks(parts, part_masks=part_masks, lengths=lengths)
+                target_tokens, target_masks = vqvae.encode_with_masks(parts, part_masks=part_masks, lengths=lengths,
+                    landmark_masks={p: batch["landmark_masks"][p].to(device) for p in PART_ORDER})
 
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -612,6 +613,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         {
             "config": model_cfg.to_dict(),
             "temporal_contract": "true_frames_masked_v1",
+            "landmark_contract": "observed_points_v1",
+            "vqvae_landmark_contract": vq_payload.get("landmark_contract", "legacy"),
             "vqvae_temporal_contract": vq_payload.get("temporal_contract", "legacy"),
             "vqvae_config": vq_cfg.to_dict(),
             "vocab": dataset.vocab.to_dict(),
@@ -629,6 +632,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         extra={
             "model_type": "GlossToPoseTransformer",
             "temporal_contract": "true_frames_masked_v1",
+            "landmark_contract": "observed_points_v1",
+            "vqvae_landmark_contract": vq_payload.get("landmark_contract", "legacy"),
             "vqvae_temporal_contract": vq_payload.get("temporal_contract", "legacy"),
             "model_config": model_cfg.to_dict(),
             "vqvae_checkpoint": vq_ckpt_path.as_posix(),

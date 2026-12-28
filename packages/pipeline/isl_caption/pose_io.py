@@ -25,6 +25,7 @@ from .schema import (
     PoseState,
     UPPER_BODY_JOINTS,
     clamp,
+    resolve_wrist_rotation,
 )
 from .subtitles import parse_subtitles
 from .translate import translate_texts
@@ -49,6 +50,12 @@ def lerp_pose(p0: PoseState, p1: PoseState, t: float) -> PoseState:
         joint: [lerp(p0.upper_body[joint][i], p1.upper_body[joint][i], u) for i in range(3)]
         for joint in UPPER_BODY_JOINTS
     }
+    # Resolve legacy mirrored rotations before interpolation, then store once.
+    for side in ("left", "right"):
+        joint = f"{side}_wrist"
+        a = resolve_wrist_rotation(p0.upper_body[joint], getattr(p0, f"{side}_wrist_rot"))
+        b = resolve_wrist_rotation(p1.upper_body[joint], getattr(p1, f"{side}_wrist_rot"))
+        upper[joint] = [lerp(a[i], b[i], u) for i in range(3)]
     if p0.left_hand_landmarks is not None and p1.left_hand_landmarks is not None:
         l_lm = [
             [lerp(p0.left_hand_landmarks[i][j], p1.left_hand_landmarks[i][j], u) for j in range(3)]
@@ -71,8 +78,8 @@ def lerp_pose(p0: PoseState, p1: PoseState, t: float) -> PoseState:
         right_hand_curls=[clamp(lerp(p0.right_hand_curls[i], p1.right_hand_curls[i], u), 0.0, 1.0) for i in range(5)],
         left_hand_spread=clamp(lerp(p0.left_hand_spread, p1.left_hand_spread, u), 0.0, 1.0),
         right_hand_spread=clamp(lerp(p0.right_hand_spread, p1.right_hand_spread, u), 0.0, 1.0),
-        left_wrist_rot=[lerp(p0.left_wrist_rot[i], p1.left_wrist_rot[i], u) for i in range(3)],
-        right_wrist_rot=[lerp(p0.right_wrist_rot[i], p1.right_wrist_rot[i], u) for i in range(3)],
+        left_wrist_rot=[0.0, 0.0, 0.0],
+        right_wrist_rot=[0.0, 0.0, 0.0],
         left_hand_landmarks=l_lm,
         right_hand_landmarks=r_lm,
         face=FaceState(

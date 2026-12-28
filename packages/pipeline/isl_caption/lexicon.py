@@ -25,6 +25,7 @@ from .schema import (
     PoseState,
     UPPER_BODY_JOINTS,
     clamp,
+    resolve_wrist_rotation,
 )
 
 _NON_COMMERCIAL_RE = re.compile(
@@ -114,17 +115,17 @@ def _make_pose(
             "head": list(head),
             "left_shoulder": list(l_sh),
             "left_elbow": list(l_el),
-            "left_wrist": list(l_wr),
+            "left_wrist": [l_wr[i] + (l_wrist_rot[i] if l_wrist_rot is not None else 0.0) for i in range(3)],
             "right_shoulder": list(r_sh),
             "right_elbow": list(r_el),
-            "right_wrist": list(r_wr),
+            "right_wrist": [r_wr[i] + (r_wrist_rot[i] if r_wrist_rot is not None else 0.0) for i in range(3)],
         },
         left_hand_curls=list(l_curls),
         right_hand_curls=list(r_curls),
         left_hand_spread=l_spread,
         right_hand_spread=r_spread,
-        left_wrist_rot=list(l_wrist_rot if l_wrist_rot is not None else l_wr),
-        right_wrist_rot=list(r_wrist_rot if r_wrist_rot is not None else r_wr),
+        left_wrist_rot=[0.0, 0.0, 0.0],
+        right_wrist_rot=[0.0, 0.0, 0.0],
         left_hand_landmarks=None,
         right_hand_landmarks=None,
         face=FaceState(
@@ -152,6 +153,12 @@ def _lerp_pose_internal(p0: PoseState, p1: PoseState, t: float) -> PoseState:
         joint: [_lerp_num(p0.upper_body[joint][i], p1.upper_body[joint][i], u) for i in range(3)]
         for joint in UPPER_BODY_JOINTS
     }
+    # Resolve legacy mirrored rotations before interpolation, then store once.
+    for side in ("left", "right"):
+        joint = f"{side}_wrist"
+        a = resolve_wrist_rotation(p0.upper_body[joint], getattr(p0, f"{side}_wrist_rot"))
+        b = resolve_wrist_rotation(p1.upper_body[joint], getattr(p1, f"{side}_wrist_rot"))
+        upper[joint] = [_lerp_num(a[i], b[i], u) for i in range(3)]
     l_lm = None
     if p0.left_hand_landmarks is not None and p1.left_hand_landmarks is not None:
         l_lm = [
@@ -180,8 +187,8 @@ def _lerp_pose_internal(p0: PoseState, p1: PoseState, t: float) -> PoseState:
         right_hand_curls=[_lerp_num(p0.right_hand_curls[i], p1.right_hand_curls[i], u) for i in range(5)],
         left_hand_spread=_lerp_num(p0.left_hand_spread, p1.left_hand_spread, u),
         right_hand_spread=_lerp_num(p0.right_hand_spread, p1.right_hand_spread, u),
-        left_wrist_rot=[_lerp_num(p0.left_wrist_rot[i], p1.left_wrist_rot[i], u) for i in range(3)],
-        right_wrist_rot=[_lerp_num(p0.right_wrist_rot[i], p1.right_wrist_rot[i], u) for i in range(3)],
+        left_wrist_rot=[0.0, 0.0, 0.0],
+        right_wrist_rot=[0.0, 0.0, 0.0],
         left_hand_landmarks=l_lm,
         right_hand_landmarks=r_lm,
         face=FaceState(

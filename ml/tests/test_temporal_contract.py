@@ -61,7 +61,8 @@ def test_empty_and_untracked_rejected(tmp_path):
 def test_research_tar_true_lengths(tmp_path):
     with tarfile.open(tmp_path/"fixture.tar","w") as ar:
         for i,n in enumerate([5,320]):
-            buf=io.BytesIO(); np.save(buf,np.ones((n,543,3),dtype=np.float32)); raw=buf.getvalue()
+            arr=np.ones((n,543,3),dtype=np.float32); arr[:,11,0]=.25; arr[:,12,0]=.75
+            buf=io.BytesIO(); np.save(buf,arr); raw=buf.getvalue()
             member=tarfile.TarInfo(f"clip{i}.npy"); member.size=len(raw); ar.addfile(member,io.BytesIO(raw))
             raw=json.dumps({"gloss":"SYNTHETIC","fps":20}).encode(); member=tarfile.TarInfo(f"clip{i}.json"); member.size=len(raw); ar.addfile(member,io.BytesIO(raw))
     ds=GloslISLTarShardDataset(tmp_path,track="research_nc",max_frames=256)
@@ -156,7 +157,10 @@ def test_both_actual_cpu_trainers_and_legacy_gate(tmp_path):
     for checkpoint in (vq,g2p):
         payload=torch.load(checkpoint,weights_only=True)
         assert payload["temporal_contract"]=="true_frames_masked_v1"
+        assert payload["landmark_contract"]=="observed_points_v1"
         assert json.loads(Path(str(checkpoint)+".meta.json").read_text())["temporal_contract"]=="true_frames_masked_v1"
         assert all(torch.isfinite(x).all() for x in payload["state_dict"].values())
-    old=torch.load(vq,weights_only=True); old.pop("temporal_contract"); torch.save(old,vq)
-    assert train_stage2(stage2_args)==1
+    original=torch.load(vq,weights_only=True)
+    for contract in ("temporal_contract", "landmark_contract"):
+        old=dict(original); old.pop(contract); torch.save(old,vq)
+        assert train_stage2(stage2_args)==1

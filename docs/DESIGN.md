@@ -52,7 +52,7 @@ Consumed identically by `packages/pipeline` (Python) and `apps/web` (TypeScript)
   - `pose.upper_body`: Euler XYZ radians for `spine`, `neck`, `head`, `left_shoulder`, `left_elbow`, `left_wrist`, `right_shoulder`, `right_elbow`, `right_wrist`
   - `pose.left_hand_curls` / `pose.right_hand_curls`: `[thumb, index, middle, ring, pinky]` normalized `0..1`
   - `pose.left_hand_spread` / `pose.right_hand_spread`: float `0..1`
-  - `pose.left_wrist_rot` / `pose.right_wrist_rot`: `[x, y, z]` radians
+  - `pose.left_wrist_rot` / `pose.right_wrist_rot`: optional additional XYZ radians; exact equality with the corresponding `upper_body` wrist is reserved for legacy mirrored values and applied once. New producers store the full wrist rotation in `upper_body` and a zero additional offset. Distinct legacy offsets remain additive; explicit equal offsets can be represented by a summed primary rotation and zero offset.
   - `pose.left_hand_landmarks` / `pose.right_hand_landmarks`: optional `21 x [x, y, z]` MediaPipe coordinates (takes priority over scalar curls when present!)
   - `pose.face`: `{ brow_raise, brow_furrow, blink, mouth_open, mouth_smile, head_nod, head_shake }` (`0..1`, `head_nod`/`head_shake` `-1..1`)
 - `warnings`: `Array<string>` (explicitly flags fallbacks or missing lexicon/MT assets)

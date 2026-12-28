@@ -7,6 +7,11 @@ import json
 import math
 from typing import Any, Literal
 
+def resolve_wrist_rotation(base: list[float], extra: list[float]) -> list[float]:
+    """Resolve legacy exact mirrors once; otherwise retain distinct XYZ offsets."""
+    return list(base) if base == extra else [base[i] + extra[i] for i in range(3)]
+
+
 SCHEMA_VERSION = "1.0.0"
 
 TokenType = Literal["time", "topic", "sign", "fingerspell", "wh", "neg"]
