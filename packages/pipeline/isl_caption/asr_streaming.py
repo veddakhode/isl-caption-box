@@ -200,6 +200,7 @@ class LatencyBudgetTracker:
             stage: deque(maxlen=max_samples) for stage in LATENCY_STAGES
         }
         self._totals: deque[float] = deque(maxlen=max_samples)
+        self._complete: deque[bool] = deque(maxlen=max_samples)
 
     def record_stage(self, stage: LatencyStage, duration_ms: float) -> None:
         """Record a single stage timing sample in milliseconds."""
@@ -240,6 +241,7 @@ class LatencyBudgetTracker:
                 for stage, val in entries:
                     self._stages[stage].append(val)
                 self._totals.append(total_ms)
+                self._complete.append(len(entries) == len(LATENCY_STAGES))
         return round(total_ms, 3)
 
     def reset(self) -> None:
@@ -248,6 +250,7 @@ class LatencyBudgetTracker:
             for buf in self._stages.values():
                 buf.clear()
             self._totals.clear()
+            self._complete.clear()
 
     def stage_stats(self, stage: LatencyStage) -> dict[str, Any]:
         """Return P50/P95 summary and roadmap targets for a single stage."""
@@ -269,6 +272,7 @@ class LatencyBudgetTracker:
         with self._lock:
             stage_snapshots = {stage: list(buf) for stage, buf in self._stages.items()}
             totals_snapshot = list(self._totals)
+            complete_totals = [total for total, complete in zip(totals_snapshot, self._complete) if complete]
 
         stages_out: dict[str, dict[str, Any]] = {}
         stage_p50_sum = 0.0
@@ -303,7 +307,14 @@ class LatencyBudgetTracker:
             "stages": stages_out,
             "total_p50_ms": round(total_p50, 3),
             "total_p95_ms": round(total_p95, 3),
-            "within_l4_budget": bool(total_p95 <= self.budget_p95_ms),
+            # Only paired, complete samples establish glass-to-glass budget
+            # compliance; partial-stage sums are diagnostic estimates.
+            "complete_sample_count": len(complete_totals),
+            "complete_p95_ms": round(_percentile(complete_totals, 95.0), 3) if complete_totals else None,
+            "within_l4_budget": (
+                _percentile(complete_totals, 95.0) <= self.budget_p95_ms
+                if complete_totals else None
+            ),
         }
 
 

@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from .asr_streaming import (
     L4_BUDGET_P95_MS,
@@ -66,6 +66,8 @@ try:
         session_id: str = Field(..., min_length=1, max_length=128, description="Server-issued stream session capability")
         text: str = Field(default="", max_length=MAX_STREAM_CHARS, description="Partial or rolling caption text chunk")
         timestamp_sec: float | None = Field(default=None, ge=0.0, description="Optional stream timestamp in seconds")
+        chunk_kind: Literal["rolling", "final"] = Field(default="rolling", description="Rolling caption revision or independent finalized text")
+        chunk_id: str | None = Field(default=None, min_length=1, max_length=128, description="Optional final-chunk retry identifier")
         flush: StrictBool = Field(default=False, description="Force-flush any buffered clause after ingesting text")
         reset: StrictBool = Field(default=False, description="Clear session buffer and overlap history before processing")
         source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
@@ -264,6 +266,8 @@ def create_app(
         session_id: str,
         text: str,
         timestamp_sec: float | None,
+        chunk_kind: Literal["rolling", "final"],
+        chunk_id: str | None,
         flush: bool,
         reset: bool,
         source_lang: str | None,
@@ -274,6 +278,8 @@ def create_app(
         allow_non_commercial_req: bool | None,
         origin: str | None,
     ) -> dict[str, Any]:
+        if chunk_id is not None and (flush or reset):
+            raise ValueError("chunk_id cannot accompany flush or reset.")
         normalized_lang = normalize_language_tag(source_lang)
         with stream_sessions.lease(session_id, origin=origin) as buf, _job():
             active_lex = _resolve_lexicon(allow_non_commercial_req)
@@ -296,7 +302,7 @@ def create_app(
                         "buffer_age_sec": 0.0,
                     }
 
-            update = buf.push(text, timestamp=timestamp_sec)
+            update = buf.push(text, timestamp=timestamp_sec, chunk_kind=chunk_kind, chunk_id=chunk_id)
             if flush:
                 flush_update = buf.flush(timestamp=timestamp_sec)
                 merged = list(update.emitted) + list(flush_update.emitted)
@@ -333,6 +339,8 @@ def create_app(
             session_id=payload.session_id,
             text=payload.text,
             timestamp_sec=payload.timestamp_sec,
+            chunk_kind=payload.chunk_kind,
+            chunk_id=payload.chunk_id,
             flush=payload.flush,
             reset=payload.reset,
             source_lang=payload.source_lang,

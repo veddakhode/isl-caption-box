@@ -69,6 +69,7 @@ Use the same JSON payload on either transport:
   "session_id": "<opaque server-issued token>",
   "text": "Hello!",
   "timestamp_sec": 1.25,
+  "chunk_kind": "rolling",
   "flush": false,
   "reset": false,
   "source_lang": "auto",
@@ -82,7 +83,11 @@ Use the same JSON payload on either transport:
 
 A WS client may omit `session_id` on its first valid message, creating a fresh unique session; the reply contains that capability. Every later message on that socket is bound to that capability. A new socket can reconnect with a valid token. Never send a token through a URL. The WS reply is a plain `StreamUpdate` JSON object plus `processing_ms` (measured after receipt, not end-to-end) and `asr_available`. On invalid input, a structured response contains `error` and `error_code`. HTTP returns 404 for expired/unknown tokens, 409 for concurrent mutation of the same session, 429 for capacity, and 413/422 for size or field limits. WebSocket closes on oversized messages, forbidden browser origin/host, or 120 seconds of idle; reconnect using the same unexpired token.
 
-One accepted request per session is processed at a time; send chunks in order. A response lost on disconnect may already have changed server state, so do not automatically replay it. Explicit `flush: true` emits pending text, and `reset: true` clears pending text/timing/overlap history. These are booleans, not message type strings. No server-driven signing queue, true microphone PCM ingestion or automatic silent flush is established by this transport.
+One accepted request per session is processed at a time; send chunks in order. A response lost on disconnect may already have changed server state, so do not automatically replay it. Explicit `flush: true` emits pending text, and `reset: true` clears pending text/timing/overlap history. These are booleans, not message type strings. `chunk_kind` defaults to `rolling` for compatibility, with suffix overlap deduplication and punctuation updates on pending text. Use `chunk_kind: "final"` for independently finalized ASR chunks (including genuine identical utterances); these append normally and still use clause boundaries and time/word limits. Rolling overlap cannot infer arbitrary transcription corrections or distinguish identical new utterances without this metadata. An optional `chunk_id` (nonempty, at most 128 characters) on a final chunk protects against duplicate mutation for the most recent 256 IDs within a session, including reconnects. Reusing an ID with different text is rejected; a retry reports current pending text and does not replay already emitted clauses. Do not combine an ID with flush/reset. Reset clears retained IDs; this is not a guaranteed-delivery protocol.
+
+An empty rolling request without flush/reset is a clock tick: send it when the pending buffer reaches its time limit during silence, then consume the normal response in order. Clients must schedule the tick; the server does not send spontaneous replies or guarantee unattended silence flushing. Omitted timestamps advance by monotonic elapsed time from the last clock reading, while explicit timestamps are clamped to nondecreasing stream time. No server-driven signing queue, true microphone PCM ingestion or automatic client-side silent flush is established by this transport.
+
+Latency tracker `within_l4_budget` is unknown (`null`) without a paired sample covering every stage. `complete_sample_count` and `complete_p95_ms` distinguish measured complete samples from estimates or partial stage timings. This is a measurement contract, not evidence that the full signing pipeline meets the target.
 
 ### Request limits
 

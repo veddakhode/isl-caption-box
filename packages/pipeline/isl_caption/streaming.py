@@ -14,6 +14,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import re
 import math
+import hashlib
 import threading
 import time
 from typing import Any, Literal
@@ -23,10 +24,12 @@ from .schema import GlossToken, NMMTag, _r
 from .subtitles import _ABBREVIATIONS, _WORD_TOKEN_RE
 from .translate import translate_texts
 
+ChunkKind = Literal["rolling", "final"]
+
 FlushReason = Literal["sentence_boundary", "max_words", "max_buffer_sec", "manual_flush"]
 
 _SENTENCE_END_CHARS: frozenset[str] = frozenset({".", "!", "?", "।", "॥", "؟", "۔", "！", "？"})
-_STRIP_PUNCT_FOR_CMP_RE = re.compile(r"^[.,!?;:()\[\]{}\"'“”‘’।॥؟۔،؛]+|[.,!?;:()\[\]{}\"'“”‘’।॥؟۔،؛]+$")
+_STRIP_PUNCT_FOR_CMP_RE = re.compile(r"^[.,!?;:()\[\]{}\"'“”‘’।॥؟۔،；！？؛]+|[.,!?;:()\[\]{}\"'“”‘’।॥؟۔،；！？؛]+$")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -181,6 +184,8 @@ class StreamingClauseBuffer:
             raise ValueError(f"max_buffer_sec must be positive, got {max_buffer_sec}")
         if max_words < 2:
             raise ValueError(f"max_words must be >= 2, got {max_words}")
+        if max_overlap_words < 1:
+            raise ValueError("max_overlap_words must be positive")
 
         self.session_id = session_id
         self.source_lang = source_lang
@@ -193,23 +198,49 @@ class StreamingClauseBuffer:
         self.lexicon = lexicon
 
         self._origin_mono = time.monotonic()
+        self._last_clock_mono = self._origin_mono
         self._pending_text: str = ""
         self._buffer_start_ts: float | None = None
         self._last_ts: float = 0.0
         self._next_cue_index: int = 1
         self._next_start_sec: float = 0.0
         self._recent_norm_words: list[str] = []
+        self._final_ids: OrderedDict[str, str] = OrderedDict()
 
     def _resolve_timestamp(self, timestamp: float | None) -> float:
+        now = time.monotonic()
         if timestamp is not None:
             ts = float(timestamp)
             if not math.isfinite(ts) or ts < 0:
                 raise ValueError("timestamp must be finite and non-negative")
             self._last_ts = max(self._last_ts, ts)
-            return self._last_ts
-        now = round(max(0.0, time.monotonic() - self._origin_mono), 4)
-        self._last_ts = max(self._last_ts, now)
+        else:
+            # Continue from the last supplied stream timestamp, not from a
+            # separate session clock that might never catch up to it.
+            self._last_ts += max(0.0, now - self._last_clock_mono)
+        self._last_clock_mono = now
         return self._last_ts
+
+    def _remember_words(self, words: list[str]) -> None:
+        self._recent_norm_words.extend(words)
+        self._recent_norm_words = self._recent_norm_words[-self.max_overlap_words :]
+
+    def _revise_pending_overlap(self, pairs: list[tuple[str, str]], overlap: int) -> None:
+        """Apply revised surface punctuation only to un-emitted suffix words."""
+        words = self._pending_text.split()
+        pending = [(i, _norm_token(word)) for i, word in enumerate(words) if _norm_token(word)]
+        count = min(len(pending), overlap)
+        if not count:
+            return
+        suffix = pending[-count:]
+        incoming = pairs[overlap - count : overlap]
+        if [n for _, n in suffix] != [n for _, n in incoming]:
+            return
+        for (idx, norm), (raw, _) in zip(suffix, incoming):
+            # Keep existing punctuation if an overlapping chunk omits it.
+            if raw.lower() != norm:
+                words[idx] = raw
+        self._pending_text = " ".join(words)
 
     def _deduplicate_incoming(self, text: str) -> tuple[str, int]:
         raw_words = [w for w in _WS_RE.split(text.strip()) if w]
@@ -219,6 +250,10 @@ class StreamingClauseBuffer:
         incoming_norm = [_norm_token(w) for w in raw_words]
         valid_pairs = [(w, n) for w, n in zip(raw_words, incoming_norm) if n]
         if not valid_pairs:
+            # A rolling caption may deliver its sentence punctuation separately.
+            if self._pending_text and all(ch in _SENTENCE_END_CHARS or ch.isspace() for ch in text):
+                if self._pending_text[-1] not in _SENTENCE_END_CHARS:
+                    self._pending_text += "".join(text.split())
             return "", 0
 
         in_norm = [n for _, n in valid_pairs]
@@ -234,6 +269,7 @@ class StreamingClauseBuffer:
 
         # Map retained normalized tokens back to original surface words (preserving punctuation).
         if overlap > 0:
+            self._revise_pending_overlap(valid_pairs, overlap)
             # Find index in raw_words corresponding to the overlap-th non-empty normalized token.
             seen_norm = 0
             cut_idx = 0
@@ -250,9 +286,7 @@ class StreamingClauseBuffer:
             kept_norm = in_norm
 
         if kept_norm:
-            self._recent_norm_words.extend(kept_norm)
-            if len(self._recent_norm_words) > self.max_overlap_words:
-                self._recent_norm_words = self._recent_norm_words[-self.max_overlap_words :]
+            self._remember_words(kept_norm)
 
         return " ".join(kept_words).strip(), overlap
 
@@ -298,14 +332,42 @@ class StreamingClauseBuffer:
                                          *pose_preview_warnings(gloss_res.tokens)])),
         )
 
-    def push(self, text: str, *, timestamp: float | None = None) -> StreamUpdate:
-        """Ingest a partial or rolling caption chunk and emit any ready clauses."""
+    def push(
+        self, text: str, *, timestamp: float | None = None,
+        chunk_kind: ChunkKind = "rolling", chunk_id: str | None = None,
+    ) -> StreamUpdate:
+        """Ingest rolling captions, explicit new finalized text, or an empty clock tick.
+
+        Final chunks are independent additions, not revisions. A caller-supplied
+        final chunk ID prevents mutations on retries within the bounded history.
+        An empty rolling request advances the buffer window without adding text.
+        """
+        if chunk_kind not in ("rolling", "final"):
+            raise ValueError("Invalid chunk_kind.")
+        if timestamp is not None and (not math.isfinite(float(timestamp)) or float(timestamp) < 0):
+            raise ValueError("timestamp must be finite and non-negative")
+        if chunk_id is not None:
+            if chunk_kind != "final" or not text.strip() or not isinstance(chunk_id, str) or not chunk_id.strip() or len(chunk_id) > 128:
+                raise ValueError("chunk_id requires nonempty final text and must be 1–128 characters.")
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if chunk_id in self._final_ids:
+                if digest != self._final_ids[chunk_id]:
+                    raise ValueError("chunk_id was already used for different final text.")
+                return StreamUpdate(
+                    self.session_id, [], self._pending_text, _count_words(self._pending_text),
+                    _count_words(text), max(0.0, self._last_ts - self._buffer_start_ts)
+                    if self._buffer_start_ts is not None else 0.0,
+                )
         # Bound a session's retained caption text even when a caller supplies
         # many tiny timestamped chunks without sentence boundaries.
         if len(self._pending_text) + len(text) > 8_000:
             raise ValueError("Pending stream text too large; flush or reset before sending more.")
         ts = self._resolve_timestamp(timestamp)
-        delta, dedup_count = self._deduplicate_incoming(text)
+        if chunk_kind == "final":
+            delta, dedup_count = _WS_RE.sub(" ", text).strip(), 0
+            self._remember_words([n for word in delta.split() if (n := _norm_token(word))])
+        else:
+            delta, dedup_count = self._deduplicate_incoming(text)
 
         if delta:
             if self._buffer_start_ts is None:
@@ -342,6 +404,10 @@ class StreamingClauseBuffer:
             if self._pending_text and self._buffer_start_ts is not None
             else 0.0
         )
+        if chunk_id is not None:
+            self._final_ids[chunk_id] = digest
+            while len(self._final_ids) > 256:
+                self._final_ids.popitem(last=False)
         return StreamUpdate(
             session_id=self.session_id,
             emitted=emitted,
@@ -372,12 +438,14 @@ class StreamingClauseBuffer:
     def reset(self) -> None:
         """Clear buffered text, overlap history, and stream timing state."""
         self._origin_mono = time.monotonic()
+        self._last_clock_mono = self._origin_mono
         self._pending_text = ""
         self._buffer_start_ts = None
         self._last_ts = 0.0
         self._next_cue_index = 1
         self._next_start_sec = 0.0
         self._recent_norm_words.clear()
+        self._final_ids.clear()
 
 
 class StreamingSessionManager:
