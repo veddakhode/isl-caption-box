@@ -54,3 +54,27 @@ mesh vertex, face/finger occlusion, collision or language comprehension.
 The actual camera measurements are reported in the local diagnostic state.
 Private local VRMs remain optional and require independent rights and
 native-signer review; no avatar asset is included in this change.
+
+### Local upload safety limits
+
+A lesson video stays local. The player first checks a recognized container,
+maximum 1 GiB, browser-readable metadata and a finite positive video track,
+with width/height ≤8,192 and ≤32 Mi pixels per frame. An incompatible or
+oversized candidate does not replace the current video or its timed-caption
+association. Failed/stale probes and replaced media object URLs are released.
+Actual codec support depends on the browser; container recognition alone does
+not certify playable video.
+
+The explicit local avatar selection remains a preview, not a license or
+native-signer approval. Before GLTFLoader parses a VRM, the self-contained
+GLB 2.0 subset requires aligned, complete JSON/BIN chunks, VRM declaration,
+bounded buffer/view/accessor and sparse ranges, resource/scene/node reference
+counts, decoded accessor and texture budgets, valid supported texture headers
+(PNG/JPEG/WebP, each dimension ≤8,192, total ≤64 Mi pixels), and a bounded
+acyclic node hierarchy. Models remain limited to 100 MiB with an 8 MiB JSON
+chunk, ≤256 MiB estimated decoded accessor bytes, ≤3 million mesh/instance
+vertices and ≤12 million indices. Unsupported compressed decoders, external
+buffers/textures and trailing chunks are rejected. Local mount fetches are
+cancelled when the selection changes and resolved scene resources are disposed
+when discarded. These are conservative resource/structure guards for this
+preview renderer, not complete glTF validation or a commercial-use assurance.

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LOCAL_AVATAR_URL, MAX_AVATAR_BYTES, validateLocalAvatar } from './avatarPolicy.ts';
+import { LOCAL_AVATAR_URL, MAX_AVATAR_BYTES, validateLocalAvatar, checkAvatarFileSelection } from './avatarPolicy.ts';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
 import { createVRMHumanoidAdapter, type HumanoidRigAdapter } from './retarget.ts';
@@ -861,7 +861,8 @@ function createShirtClarityController(vrm: VRM): {
  * Shared GLTFLoader + VRMLoaderPlugin core helper used by both file uploads and URL auto-loading.
  * Automatically normalizes legacy VRM 0.x orientation via VRMUtils.rotateVRM0(vrm).
  */
-async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string): Promise<LoadedVRMAvatar> {
+async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string, signal?:AbortSignal): Promise<LoadedVRMAvatar> {
+  signal?.throwIfAborted();
   const manager = new THREE.LoadingManager();
   manager.setURLModifier((url) => {
     if (url.startsWith('blob:') || url.startsWith('data:')) return url;
@@ -870,7 +871,9 @@ async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string): 
   const loader = new GLTFLoader(manager);
   loader.register((parser) => new VRMLoaderPlugin(parser));
 
-  const gltf = await loader.loadAsync(sourceUrl);
+  const gltf = await loader.loadAsync(sourceUrl).catch(()=>{throw new Error('Could not parse this local VRM model.');});
+  try {
+  signal?.throwIfAborted();
   const vrm = gltf.userData.vrm as VRM | undefined;
   if (!vrm) {
     throw new Error('The file does not contain a valid VRM humanoid model.');
@@ -945,17 +948,24 @@ async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string): 
     disposeExtra: shirtClarity.dispose,
   });
   return { adapter, vrm, framingCenter, framingDistance, vrmVersion };
+  }catch(err){
+    // A parsed-but-invalid or cancelled model must not retain its scene resources.
+    VRMUtils.deepDispose(gltf.scene);
+    if(signal?.aborted)signal.throwIfAborted();
+    throw new Error('Local file could not be prepared as a VRM humanoid model.');
+  }
 }
 
 /**
  * Loads a user-dropped/uploaded .vrm file via GLTFLoader + VRMLoaderPlugin.
  * Automatically normalizes legacy VRM 0.x orientation via VRMUtils.rotateVRM0(vrm).
  */
-export async function loadVRMAvatarFromFile(file: File): Promise<LoadedVRMAvatar> {
-  await validateLocalAvatar(file);
+export async function loadVRMAvatarFromFile(file: File, signal?:AbortSignal): Promise<LoadedVRMAvatar> {
+  checkAvatarFileSelection(file);signal?.throwIfAborted();
+  await validateLocalAvatar(file);signal?.throwIfAborted();
   const objectUrl = URL.createObjectURL(file);
   try {
-    return await loadVRMAvatarFromSource(objectUrl, file.name);
+    return await loadVRMAvatarFromSource(objectUrl, file.name, signal);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -965,12 +975,14 @@ export async function loadVRMAvatarFromFile(file: File): Promise<LoadedVRMAvatar
  * Loads a hosted/public .vrm avatar by URL (e.g. '/avatars/default.vrm').
  * Rejects HTML SPA fallback responses cleanly before invoking GLTFLoader.
  */
-export async function loadVRMAvatarFromUrl(url: string): Promise<LoadedVRMAvatar> {
+export async function loadVRMAvatarFromUrl(url: string, signal?:AbortSignal): Promise<LoadedVRMAvatar> {
   if (url !== LOCAL_AVATAR_URL) throw new Error('Only the explicit local avatar mount is allowed.');
-  const response = await fetch(url, { redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(20_000) });
-  if (!response.ok) throw new Error(`Local VRM mount is unavailable (${response.status}).`);
-  if ((response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) throw new Error('No local VRM is mounted.');
-  if (Number(response.headers.get('content-length')) > MAX_AVATAR_BYTES) throw new Error('VRM exceeds 100 MiB.');
+  const timeout=AbortSignal.timeout(20_000);
+  const requestSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+  const response = await fetch(url, { redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: requestSignal });
+  if (!response.ok) {await response.body?.cancel().catch(()=>{});throw new Error(`Local VRM mount is unavailable (${response.status}).`);}
+  if ((response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) {await response.body?.cancel().catch(()=>{});throw new Error('No local VRM is mounted.');}
+  if (Number(response.headers.get('content-length')) > MAX_AVATAR_BYTES) {await response.body?.cancel().catch(()=>{});throw new Error('VRM exceeds 100 MiB.');}
   const reader=response.body?.getReader();
   if (!reader) throw new Error('Local avatar response has no body.');
   const chunks: BlobPart[]=[];
@@ -981,12 +993,12 @@ export async function loadVRMAvatarFromUrl(url: string): Promise<LoadedVRMAvatar
       bytes+=value.byteLength; if(bytes>MAX_AVATAR_BYTES) throw new Error('VRM exceeds 100 MiB.');
       chunks.push(new Uint8Array(value));
     }
-  } finally { await reader.cancel().catch(()=>{}); }
+  } finally { await reader.cancel().catch(()=>{});reader.releaseLock(); }
   const blob=new Blob(chunks,{type:'model/gltf-binary'});
-  await validateLocalAvatar(blob);
+  signal?.throwIfAborted();await validateLocalAvatar(blob);signal?.throwIfAborted();
   const objectUrl = URL.createObjectURL(blob);
   try {
-    return await loadVRMAvatarFromSource(objectUrl, extractDisplayNameFromUrl(url));
+    return await loadVRMAvatarFromSource(objectUrl, extractDisplayNameFromUrl(url), signal);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

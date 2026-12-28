@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import {validateLocalVideoFile,validateVideoMetadata,MAX_VIDEO_BYTES} from '../src/localMedia.ts';
+const file=(b,type='video/mp4')=>new Blob([b],{type});
+const mp4=Buffer.alloc(20);mp4.writeUInt32BE(20);mp4.write('ftyp',4);await validateLocalVideoFile(file(mp4));
+const webm=Buffer.alloc(20);Buffer.from([0x1a,0x45,0xdf,0xa3]).copy(webm);await validateLocalVideoFile(file(webm,''));
+const ogg=Buffer.alloc(20);ogg.write('OggS');await validateLocalVideoFile(file(ogg,'application/ogg'));
+await assert.rejects(validateLocalVideoFile(file(mp4,'text/html')),/supported local video/);
+await assert.rejects(validateLocalVideoFile(file(Buffer.from('<html>not a video</html>'))),/container/);
+await assert.rejects(validateLocalVideoFile({size:MAX_VIDEO_BYTES+1,type:'video/mp4',slice(){assert.fail('oversized file read');}}),/1 GiB/);
+assert.deepEqual(validateVideoMetadata(10,3840,2160),{duration:10,width:3840,height:2160});
+for(const args of [[Infinity,640,360],[0,640,360],[1,0,0],[1,8193,800],[1,8192,8192]])assert.throws(()=>validateVideoMetadata(...args),/video track|dimensions/);
+console.log('Video container/MIME/size, finite playable metadata and pixel budget passed.');

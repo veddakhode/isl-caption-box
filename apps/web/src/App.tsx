@@ -24,7 +24,8 @@ import {
 } from 'lucide-react';
 import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
 import { isExportModeUrl, registerExportHook } from './exportHook.ts';
-import { LOCAL_AVATAR_URL, localAvatarSelected } from './avatarPolicy.ts';
+import { LOCAL_AVATAR_URL, localAvatarSelected, checkAvatarFileSelection } from './avatarPolicy.ts';
+import { validateLocalVideoFile, validateVideoMetadata, probeLocalVideo } from './localMedia.ts';
 import { LiveStreamPanel } from './LiveStreamPanel.tsx';
 import { LiveAvatarViewport } from './LiveAvatarViewport.tsx';
 import { LiveAvatarQueue, type StreamPlanRequest, type StreamPlanResult } from './liveAvatarQueue.ts';
@@ -224,6 +225,10 @@ export function App() {
   const [pipOffset, setPipOffset] = useState<{ x: number; y: number }>({ x: 20, y: 20 });
 
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const activeVideoUrlRef=useRef<string|null>(null);
+  activeVideoUrlRef.current=videoUrl;
+  const videoUploadRef=useRef<AbortController|null>(null);
+  useEffect(()=>()=>videoUploadRef.current?.abort(),[]);
   const [captionAssociation, setCaptionAssociation] = useState<{videoUrl: string; plan: CaptionPlan} | null>(null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [videoName, setVideoName] = useState<string | null>(null);
@@ -654,39 +659,40 @@ export function App() {
     setPlannerNotice(`Loaded ${file.name} (${localPlan.cues.length} cues detected).`);
   }, [invalidatePlanRequest, videoUrl]);
 
-  const handleVideoUpload = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      invalidatePlanRequest();
-      setCaptionAssociation(null);
-      setPlannerNotice(null);
-      if (videoUrl) URL.revokeObjectURL(videoUrl);
-      const nextUrl = URL.createObjectURL(file);
-      videoRef.current?.pause(); setVideoDuration(0); setEducatorPlaybackError(null);
-      setVideoUrl(nextUrl);
-      setVideoName(file.name);
-      setPipEnabled(true);
-      setIsPlaying(false);
-      currentTimeRef.current = 0;
-      setCurrentTime(0);
-      e.target.value = '';
-    },
-    [videoUrl, invalidatePlanRequest],
-  );
+  const handleVideoUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file=e.currentTarget.files?.[0];
+    if(!file)return;
+    e.currentTarget.value='';
+    videoUploadRef.current?.abort();
+    const controller=new AbortController();videoUploadRef.current=controller;
+    let candidate:string|null=null;
+    setPlannerNotice('Checking local video…');
+    try{
+      await validateLocalVideoFile(file);
+      if(controller.signal.aborted)return;
+      candidate=URL.createObjectURL(file);
+      const metadata=await probeLocalVideo(candidate,controller.signal);
+      if(controller.signal.aborted)return;
+      // Only now replace the previous valid video/caption association.
+      invalidatePlanRequest();setCaptionAssociation(null);setPlannerNotice(null);
+      videoRef.current?.pause();setEducatorPlaybackError(null);setVideoDuration(metadata.duration);
+      setVideoUrl(candidate);candidate=null;
+      setVideoName(file.name);setPipEnabled(true);setIsPlaying(false);
+      currentTimeRef.current=0;setCurrentTime(0);
+    }catch(err){
+      if(!controller.signal.aborted)setPlannerNotice(`Video rejected: ${err instanceof Error?err.message:'Invalid local video.'} Previous media unchanged.`);
+    }finally{
+      if(candidate)URL.revokeObjectURL(candidate);
+      if(videoUploadRef.current===controller)videoUploadRef.current=null;
+    }
+  },[invalidatePlanRequest]);
 
   const handleClearVideo = useCallback(() => {
-    invalidatePlanRequest();
-    setCaptionAssociation(null);
-    setPlannerNotice(null);
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
-    videoRef.current?.pause();
-    setVideoDuration(0); setEducatorPlaybackError(null);
-    setVideoUrl(null);
-    setVideoName(null);
-    setVideoEl(null);
-    setIsPlaying(false);
-  }, [videoUrl, invalidatePlanRequest]);
+    videoUploadRef.current?.abort();
+    invalidatePlanRequest();setCaptionAssociation(null);setPlannerNotice(null);
+    videoRef.current?.pause();setVideoDuration(0);setEducatorPlaybackError(null);
+    setVideoUrl(null);setVideoName(null);setVideoEl(null);setIsPlaying(false);
+  },[invalidatePlanRequest]);
 
   const changePlayerView = useCallback((next: boolean) => {
     if (next) setAutoLivePreview(false);
@@ -698,13 +704,22 @@ export function App() {
     if (next) url.searchParams.set('view', 'educator'); else url.searchParams.delete('view');
     window.history.replaceState(null, '', url);
   }, [plan.duration_sec, setAutoLivePreview]);
+  const handleEducatorVideoError = useCallback((el:HTMLVideoElement) => {
+    if(el!==videoRef.current || el.getAttribute('src')!==activeVideoUrlRef.current)return;
+    invalidatePlanRequest();el.pause();
+    setIsPlaying(false);setVideoDuration(0);setCaptionAssociation(null);
+    setVideoUrl(null);setVideoName(null);setVideoEl(null);
+    setEducatorPlaybackError('This video could not be played. Choose another local video.');
+    setPlannerNotice('Video could not be played and was released. Choose another local video.');
+  },[invalidatePlanRequest]);
   const handleEducatorMetadata = useCallback((el: HTMLVideoElement) => {
-    if (!Number.isFinite(el.duration) || el.duration <= 0) return;
+    if(el!==videoRef.current || el.getAttribute('src')!==activeVideoUrlRef.current)return;
+    try{validateVideoMetadata(el.duration,el.videoWidth,el.videoHeight);}catch{handleEducatorVideoError(el);return;}
     setVideoDuration(el.duration); setEducatorPlaybackError(null);
-    el.playbackRate = playbackRate;
-    const next = Math.min(el.duration, currentTimeRef.current);
-    el.currentTime = next; currentTimeRef.current = next; setCurrentTime(next);
-  }, [playbackRate]);
+    el.playbackRate=playbackRate;
+    const next=Math.min(el.duration,currentTimeRef.current);
+    el.currentTime=next;currentTimeRef.current=next;setCurrentTime(next);
+  },[playbackRate,handleEducatorVideoError]);
   const handleEducatorVideoTime = useCallback((time: number) => {
     currentTimeRef.current = time; setCurrentTime(time);
     if (!isPlaying) { stageRef.current?.renderTimeExact(Math.min(time, plan.duration_sec), true); currentTimeRef.current = time; }
@@ -718,18 +733,18 @@ export function App() {
     const actual = videoRef.current?.currentTime ?? currentTimeRef.current;
     currentTimeRef.current = actual; setCurrentTime(actual);
   }, []);
-  const handleEducatorVideoError = useCallback(() => {
-    setIsPlaying(false); setVideoDuration(0); setEducatorPlaybackError('This video could not be played. Choose another local video.');
-  }, []);
   const handleEducatorReady = useCallback((ready: boolean, error?: string | null) => { setIsRigReady(ready); setEducatorRenderError(error ?? null); }, []);
 
+  const selectLocalVrm=useCallback((file:File)=>{
+    try{checkAvatarFileSelection(file);}catch(err){
+      setPlannerNotice(`Avatar rejected: ${err instanceof Error?err.message:'Invalid local model.'} Previous selection unchanged.`);return;
+    }
+    setPlannerNotice(null);setUseLocalMount(false);setVrmFile(file);
+  },[]);
   const handleVrmUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUseLocalMount(false);
-    setVrmFile(file);
-    e.target.value = '';
-  }, []);
+    const file=e.currentTarget.files?.[0];if(!file)return;
+    e.currentTarget.value='';selectLocalVrm(file);
+  },[selectLocalVrm]);
 
   const handleVrmDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -745,13 +760,11 @@ export function App() {
     setIsDraggingVrm(false);
     const file = Array.from(e.dataTransfer.files).find((f) => f.name.toLowerCase().endsWith('.vrm'));
     if (file) {
-      setUseLocalMount(false);
-      setVrmFile(file);
-      setPlannerNotice(`Loaded avatar ${file.name}.`);
+      selectLocalVrm(file);
     } else {
       setPlannerNotice('Drop a .vrm humanoid avatar file to swap out the built-in signer.');
     }
-  }, []);
+  }, [selectLocalVrm]);
 
   const handleCopyCommand = useCallback(async () => {
     try {
@@ -893,14 +906,17 @@ export function App() {
               </span>
             </div>
 
+            {!videoUrl && educatorPlaybackError && <div className="notice-banner notice-banner--amber" role="alert">{educatorPlaybackError}</div>}
             {videoUrl && (
               <video
+                key={videoUrl}
                 ref={handleVideoRef}
                 src={videoUrl}
                 className="base-video"
                 playsInline
                 onLoadedMetadata={e => handleEducatorMetadata(e.currentTarget)}
                 onEnded={() => setIsPlaying(false)}
+                onError={e=>handleEducatorVideoError(e.currentTarget)}
                 onTimeUpdate={(e) => {
                   if (!isPlaying) {
                     const t = e.currentTarget.currentTime;
@@ -1408,6 +1424,7 @@ export function App() {
                   </button>
                 )}
 
+                {plannerNotice && <div className="notice-banner notice-banner--amber" role="status">{plannerNotice}</div>}
                 {avatarStatus.error && (
                   <div className="notice-banner notice-banner--amber" role="alert">
                     {avatarStatus.error} — reverted to built-in signer.

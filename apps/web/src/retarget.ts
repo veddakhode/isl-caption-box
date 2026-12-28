@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { VRM, VRMHumanBoneName } from '@pixiv/three-vrm';
+import { VRMUtils, type VRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
 import type { FacePose, FingerCurls, HandLandmarks, NMMTag, PoseData, Vec3 } from './types.ts';
 
 /**
@@ -176,6 +176,7 @@ export function createVRMHumanoidAdapter(
   options: { setHandClarity?: (enabled: boolean) => void; disposeExtra?: () => void } = {},
 ): HumanoidRigAdapter {
   const manager = vrm.expressionManager;
+  let disposed=false;
 
   const hasExpr = (name: string): boolean => Boolean(manager?.getExpression(name));
 
@@ -246,21 +247,8 @@ export function createVRMHumanoidAdapter(
       vrm.update(deltaSec);
     },
     dispose() {
-      options.disposeExtra?.();
-      const geometries = new Set<THREE.BufferGeometry>();
-      const materials = new Set<THREE.Material>();
-      vrm.scene.traverse((obj) => {
-        const mesh = obj as THREE.Mesh;
-        if (mesh.isMesh) {
-          if (mesh.geometry) geometries.add(mesh.geometry);
-          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-          for (const mat of mats) {
-            if (mat) materials.add(mat);
-          }
-        }
-      });
-      for (const g of geometries) g.dispose();
-      for (const m of materials) m.dispose();
+      if(disposed)return;disposed=true;
+      try{options.disposeExtra?.();}finally{VRMUtils.deepDispose(vrm.scene);}
     },
   };
 }

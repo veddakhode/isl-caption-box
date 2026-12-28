@@ -1241,6 +1241,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       if (!scene || !camera) return;
 
       let cancelled = false;
+      const selectionAbort=new AbortController();
       selectionSettledRef.current = false; rigReadyRef.current = false; avatarErrorRef.current = null;
       onReadyChangeRef.current?.(false);
       const commitRenderedRig = (nextRig: HumanoidRigAdapter, info: { mode: 'builtin' | 'vrm'; name: string; vrmVersion?: string; error: string | null }) => {
@@ -1260,7 +1261,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         const builtIn = rigRef.current?.mode === 'builtin' ? rigRef.current : createBuiltInSigner({educator: presentationRef.current === "educator"});
         commitRenderedRig(builtIn, { mode: 'builtin', name: builtIn.name, error: errorMessage });
       };
-      const selected = vrmFile ? loadVRMAvatarFromFile(vrmFile) : defaultAvatarUrl ? loadVRMAvatarFromUrl(defaultAvatarUrl) : null;
+      const selected = vrmFile ? loadVRMAvatarFromFile(vrmFile,selectionAbort.signal) : defaultAvatarUrl ? loadVRMAvatarFromUrl(defaultAvatarUrl,selectionAbort.signal) : null;
       if (!selected) applyBuiltInFallback(null);
       else selected.then((loaded) => {
         if (cancelled) { loaded.adapter.dispose(); return; }
@@ -1271,7 +1272,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       });
 
       return () => {
-        cancelled = true;
+        cancelled = true;selectionAbort.abort();
       };
     }, [clearAllTrails, currentTimeRef, defaultAvatarUrl, refreshRigEnvelope, renderSceneAtTime, vrmFile]);
 

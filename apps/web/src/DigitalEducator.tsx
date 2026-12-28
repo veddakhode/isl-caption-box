@@ -26,7 +26,7 @@ interface Props {
   onVideoMetadata: (element: HTMLVideoElement) => void;
   onVideoTime: (time: number) => void;
   onVideoEnd: () => void;
-  onVideoError: () => void;
+  onVideoError: (element: HTMLVideoElement) => void;
   onUploadVideo: (event: ChangeEvent<HTMLInputElement>) => void;
   onUploadCaptions: (event: ChangeEvent<HTMLInputElement>) => void;
   onRemoveVideo: () => void;
@@ -136,7 +136,7 @@ export function DigitalEducator(p: Props) {
             <section className="edu-video-panel" aria-label="Lesson video" aria-hidden={isl && layout==="focus"}>
               <div className="edu-panel-heading"><div><Film size={17}/><h2>Lesson video</h2></div><span>{p.videoUrl ? 'Local file' : 'Not loaded'}</span></div>
               <div className={`edu-video-surface ${p.videoUrl ? "" : "edu-video-surface--empty"}`}>
-                {p.videoUrl ? <video ref={p.onVideoRef} src={p.videoUrl} playsInline preload="metadata" onLoadedMetadata={e => p.onVideoMetadata(e.currentTarget)} onTimeUpdate={e => p.onVideoTime(e.currentTarget.currentTime)} onEnded={p.onVideoEnd} onError={p.onVideoError} onWaiting={()=>setBuffering(true)} onPlaying={()=>setBuffering(false)} onCanPlay={()=>setBuffering(false)} /> : <div className="edu-video-empty"><span className="edu-empty-icon"><Film size={36}/></span><h3>No lesson video loaded</h3><p>Upload a video from your device, or play the timed caption preview without one.</p><label className="edu-button edu-light-button"><Upload size={18}/> Upload lesson video<input type="file" aria-label="Upload lesson video" accept="video/*" onChange={p.onUploadVideo}/></label></div>}
+                {p.videoUrl ? <video key={p.videoUrl} ref={p.onVideoRef} src={p.videoUrl} playsInline preload="metadata" onLoadedMetadata={e => p.onVideoMetadata(e.currentTarget)} onTimeUpdate={e => p.onVideoTime(e.currentTarget.currentTime)} onEnded={p.onVideoEnd} onError={e=>p.onVideoError(e.currentTarget)} onWaiting={()=>setBuffering(true)} onPlaying={()=>setBuffering(false)} onCanPlay={()=>setBuffering(false)} /> : <div className="edu-video-empty"><span className="edu-empty-icon"><Film size={36}/></span><h3>No lesson video loaded</h3><p>Upload a video from your device, or play the timed caption preview without one.</p><label className="edu-button edu-light-button"><Upload size={18}/> Upload lesson video<input type="file" aria-label="Upload lesson video" accept="video/*" onChange={p.onUploadVideo}/></label></div>}
                 {p.videoUrl && p.playbackError && <div className="edu-media-notice" role="alert"><AlertTriangle size={19}/>{p.playbackError}</div>}
                 {p.videoUrl && !p.videoDuration && !p.playbackError && <div className="edu-media-notice" role="status">Loading video…</div>}
                 {p.videoUrl && p.videoDuration>0 && buffering && p.playing && !p.playbackError && <div className="edu-media-notice" role="status">Buffering…</div>}
