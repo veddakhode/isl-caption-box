@@ -103,7 +103,7 @@ export function DigitalEducator(p: Props) {
   const unavailable = !cue || !token || token.pose_source === 'fingerspell_placeholder';
   const blocked = Boolean(p.renderError);
   const hideSigner = !isl || unavailable || blocked;
-  const signStatus = !isl ? 'ISL preview off' : p.renderError ? 'Signer unavailable: WebGL error' : p.avatar.error ? 'Selected avatar failed · built-in fallback only' : !p.planUsable ? 'No matching timed caption plan · signing unavailable' : !cue ? 'No timed sign at this point' : !token || token.pose_source === 'fingerspell_placeholder' ? 'Sign unavailable · text only' : !p.rigReady ? 'Loading preview signer…' : token.pose_origin === 'neural_generated' ? 'AI-generated motion · unvalidated' : token.pose_source === 'lexicon' ? 'Captured motion · unvalidated' : 'Procedural preview · unvalidated';
+  const signStatus = !isl ? 'ISL preview off' : p.renderError ? (p.renderError.startsWith('Educator framing') ? 'Signing frame unavailable · text only' : 'Signer unavailable: WebGL error') : p.avatar.error ? 'Selected avatar failed · built-in fallback only' : !p.planUsable ? 'No matching timed caption plan · signing unavailable' : !cue ? 'No timed sign at this point' : !token || token.pose_source === 'fingerspell_placeholder' ? 'Sign unavailable · text only' : !p.rigReady ? 'Loading preview signer…' : token.pose_origin === 'neural_generated' ? 'AI-generated motion · unvalidated' : token.pose_source === 'lexicon' ? 'Captured motion · unvalidated' : 'Procedural preview · unvalidated';
   const canPlay = p.duration > 0 && (!p.videoUrl || p.videoDuration > 0);
   const chooseLayout=(next: string)=>{
     if(next==='videoOnly'){setIsl(false);return;}

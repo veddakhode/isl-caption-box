@@ -33,3 +33,24 @@ belong to the current video selection. Replacing the video clears that associati
 plain scripts, demo plans and unrelated live captions do not silently match it.
 Attach the matching SRT/VTT after selecting the lesson video. This is an explicit
 user association, not automated synchronization or proof that the captions match the speech.
+
+### Lesson eye-height framing
+
+The lesson player alone uses a 38° frontal perspective camera at a fixed
+eye-height anchor (built-in eye geometry, mapped VRM eyes when available,
+otherwise an explicitly estimated head offset). Studio, live preview and
+export keep their existing camera behavior. The fit samples up to 48 actual
+discrete plan frames (all frames for a shorter plan); padded supports from
+both shoulders/arms/wrists, all distal digits, hips and rotating head bounds
+are used rather than a global mesh bounding box. At the actual canvas aspect
+the target is at least 8% left/right/bottom and 10% top support clearance.
+Aim and eye height remain fixed across playback/seek; the camera may expand
+outward if an unsampled/interpolated pose exceeds the fit. A new plan, rig or
+viewport aspect recalibrates the profile. Nonfinite/depth/absent required
+bone or unfit support geometry suppresses signing and leaves captions visible.
+
+This is a bounded normalized-bone support estimate, not a guarantee of every
+mesh vertex, face/finger occlusion, collision or language comprehension.
+The actual camera measurements are reported in the local diagnostic state.
+Private local VRMs remain optional and require independent rights and
+native-signer review; no avatar asset is included in this change.
