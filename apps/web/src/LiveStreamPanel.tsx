@@ -1,4 +1,4 @@
-import { useId, useState, type CSSProperties, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   Send,
 } from 'lucide-react';
 import { NMM_LABELS } from './types.ts';
+import type { StreamEmissionEvent, StreamPlanRequest, StreamPlanResult } from './liveAvatarQueue.ts';
 import {
   useLiveStream,
   type LiveStreamStatus,
@@ -24,6 +25,10 @@ export interface LiveStreamPanelProps {
   wpm?: number;
   preferNeural?: boolean;
   onSelectClause?: (clause: StreamClause) => void;
+  autoPreviewEnabled?: boolean;
+  onAutoPreviewChange?: (enabled: boolean) => void;
+  onStreamEvent?: (event: StreamEmissionEvent) => void;
+  registerPlanRequester?: (requester: ((request: StreamPlanRequest, signal: AbortSignal) => Promise<StreamPlanResult>) | null) => void;
 }
 
 const STREAM_LANGUAGES: ReadonlyArray<{ value: string; label: string }> = [
@@ -250,7 +255,7 @@ export function LiveStreamPanel({
   maxWords = 16,
   wpm = 130,
   preferNeural = true,
-  onSelectClause,
+  onSelectClause, autoPreviewEnabled = false, onAutoPreviewChange, onStreamEvent, registerPlanRequester,
 }: LiveStreamPanelProps) {
   const headingId = useId();
   const langSelectId = useId();
@@ -259,6 +264,8 @@ export function LiveStreamPanel({
   const [sourceLang, setSourceLang] = useState<string>(initialSourceLang);
   const [chunkDraft, setChunkDraft] = useState<string>('');
   const [isBusy, setIsBusy] = useState<boolean>(false);
+  const previewEpoch = useRef(0);
+  useEffect(() => () => { previewEpoch.current++; }, []);
 
   const {
     status,
@@ -274,18 +281,39 @@ export function LiveStreamPanel({
     flush,
     reset,
     startMic,
-    stopMic,
+    stopMic, requestStreamPlan,
   } = useLiveStream({
     apiBaseUrl,
     sourceLang,
     maxBufferSec,
     maxWords,
     wpm,
-    preferNeural,
+    preferNeural, onStreamEvent,
   });
 
+  useEffect(() => {
+    registerPlanRequester?.(requestStreamPlan);
+    return () => registerPlanRequester?.(null);
+  }, [registerPlanRequester, requestStreamPlan]);
+
+  const handleToggleAutoPreview = async () => {
+    if (isBusy || !onAutoPreviewChange) return;
+    if (autoPreviewEnabled) { onAutoPreviewChange(false); return; }
+    // Explicit fresh/reset session: never interpret old retained history as
+    // current ordered playback. Stop speech capture during reset.
+    const epoch = ++previewEpoch.current;
+    setIsBusy(true);
+    stopMic();
+    try {
+      await reset();
+      if (epoch === previewEpoch.current) onAutoPreviewChange(true);
+    } catch { /* transport reports errors; leave preview disabled */ }
+    finally { if (epoch === previewEpoch.current) setIsBusy(false); }
+  };
+  const handleDisconnect = () => { onAutoPreviewChange?.(false); disconnect(); };
+
   const statusMeta = STATUS_META[status];
-  const isConnectedOrTrying = status === 'live_ws' || status === 'connecting';
+  const isConnectedOrTrying = status === 'live_ws' || status === 'connecting' || status === 'fallback_http';
   const micTooltip = !speechSupported
     ? 'Browser Web Speech API (SpeechRecognition) is not supported here — use manual chunk input instead.'
     : isListening
@@ -347,6 +375,11 @@ export function LiveStreamPanel({
         <span className="panel-meta">{maxBufferSec.toFixed(1)}s SOV buffer</span>
       </div>
 
+      {onAutoPreviewChange && <div className="live-auto-toggle">
+        <button type="button" className="btn btn--secondary" aria-pressed={autoPreviewEnabled} disabled={isBusy}
+          onClick={()=>void handleToggleAutoPreview()}>{autoPreviewEnabled?'Disable live avatar preview':'Enable live avatar preview (resets stream)'}</button>
+        <p className="helper-note">Optional captured-only preview. Enabling clears prior live history and stops the mic during reset. Missing or unavailable clips remain captions only.</p>
+      </div>}
       {/* Status + Latency + Connection + Mic Toolbar */}
       <div style={styles.toolbar}>
         <span
@@ -374,7 +407,7 @@ export function LiveStreamPanel({
           className="compact-select"
           value={sourceLang}
           onChange={(e) => setSourceLang(e.target.value)}
-          disabled={isListening}
+          disabled={isListening || isBusy}
           aria-label="Streaming source language"
           style={{ fontFamily: 'var(--font-sans)', fontSize: '0.72rem', padding: '4px 7px' }}
         >
@@ -389,7 +422,8 @@ export function LiveStreamPanel({
           type="button"
           className={`btn ${isConnectedOrTrying ? 'btn--ghost' : 'btn--secondary'}`}
           style={styles.compactBtn}
-          onClick={isConnectedOrTrying ? disconnect : connect}
+          onClick={isConnectedOrTrying ? handleDisconnect : connect}
+          disabled={isBusy}
           aria-label={isConnectedOrTrying ? 'Disconnect live stream' : 'Connect live stream WebSocket'}
         >
           {isConnectedOrTrying ? 'Disconnect' : 'Connect'}
@@ -400,7 +434,7 @@ export function LiveStreamPanel({
           className={`btn ${isListening ? 'btn--primary' : 'btn--secondary'}`}
           style={styles.compactBtn}
           onClick={handleToggleMic}
-          disabled={!speechSupported}
+          disabled={!speechSupported || isBusy}
           aria-pressed={isListening}
           aria-label={isListening ? 'Stop microphone capture' : 'Start microphone capture'}
           title={micTooltip}
@@ -425,6 +459,7 @@ export function LiveStreamPanel({
           id={chunkInputId}
           type="text"
           value={chunkDraft}
+          disabled={isBusy}
           onChange={(e) => setChunkDraft(e.target.value)}
           placeholder="Type partial caption chunk…"
           style={styles.chunkInput}
@@ -514,9 +549,10 @@ export function LiveStreamPanel({
                         type="button"
                         className="cue-jump-btn"
                         onClick={() => onSelectClause(clause)}
-                        aria-label={`Select clause ${clause.cue_index}`}
+                        aria-label={`Generate separate unvalidated Studio preview for clause ${clause.cue_index}`}
+                        title="Separate unvalidated Studio preview; not authoritative live signing"
                       >
-                        <span className="cue-index">#{clause.cue_index}</span>
+                        <span className="cue-index">#{clause.cue_index} · Studio preview</span>
                         <span className="mono-time mono-time--dim">
                           {clause.start_sec.toFixed(1)}s–{clause.end_sec.toFixed(1)}s
                         </span>

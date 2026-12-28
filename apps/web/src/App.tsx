@@ -26,6 +26,8 @@ import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.t
 import { isExportModeUrl, registerExportHook } from './exportHook.ts';
 import { LOCAL_AVATAR_URL, localAvatarSelected } from './avatarPolicy.ts';
 import { LiveStreamPanel } from './LiveStreamPanel.tsx';
+import { LiveAvatarViewport } from './LiveAvatarViewport.tsx';
+import { LiveAvatarQueue, type StreamPlanRequest, type StreamPlanResult } from './liveAvatarQueue.ts';
 import { DigitalEducator } from './DigitalEducator.tsx';
 import { parseCaptionPlan, readPlanResponse, PLAN_LIMITS } from './planValidation.ts';
 import { SAMPLE_PLANS } from './samplePlans.ts';
@@ -246,6 +248,16 @@ export function App() {
 
   const [usePipelineApi, setUsePipelineApi] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('script');
+  const [autoLiveEnabled, setAutoLiveEnabled] = useState(false);
+  const livePlanRequester = useRef<((request: StreamPlanRequest, signal: AbortSignal) => Promise<StreamPlanResult>) | null>(null);
+  const [liveQueue] = useState(() => new LiveAvatarQueue({
+    fetchPlan: (request, signal) => livePlanRequester.current?.(request, signal) ?? Promise.resolve({ kind: 'cancelled' }),
+    validatePlan: parseCaptionPlan,
+  }));
+  const registerLiveRequester = useCallback((requester: typeof livePlanRequester.current) => {
+    livePlanRequester.current = requester;
+    if (!requester) liveQueue.clear();
+  }, [liveQueue]);
   const [apiState, setApiState] = useState<'idle' | 'checking' | 'online' | 'offline'>('idle');
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [plannerNotice, setPlannerNotice] = useState<string | null>(null);
@@ -257,6 +269,25 @@ export function App() {
     setIsGenerating(false);
   }, []);
 
+
+  const setAutoLivePreview = useCallback((enabled: boolean) => {
+    if (enabled) {
+      invalidatePlanRequest();
+      videoRef.current?.pause();
+      setIsPlaying(false);
+      setPlannerNotice(null);
+      setIsRigReady(false);
+    }
+    liveQueue.setEnabled(enabled);
+    setAutoLiveEnabled(enabled);
+  }, [invalidatePlanRequest, liveQueue]);
+  useEffect(() => {
+    if (activeTab !== 'live' || educatorMode || exportMode) {
+      liveQueue.setEnabled(false);
+      setAutoLiveEnabled(false);
+    }
+  }, [activeTab, educatorMode, exportMode, liveQueue]);
+  useEffect(() => () => liveQueue.setEnabled(false), [liveQueue]);
 
   const exportCommand = useMemo(
     () =>
@@ -557,12 +588,12 @@ export function App() {
             setCurrentTime(0);
             setIsPlaying(true);
             setPlannerNotice(
-              `Loaded live clause #${clause.cue_index} via Pipeline API (${result.plan.source_language_label} · ${result.plan.translation_backend}).`,
+              `Separate unvalidated Studio preview for clause #${clause.cue_index} via Pipeline API; not authoritative live signing (${result.plan.source_language_label} · ${result.plan.translation_backend}).`,
             );
             return;
           }
           setApiState(result.apiState);
-          setPlannerNotice(result.notice);
+          setPlannerNotice(`Separate unvalidated Studio preview; not authoritative live signing. ${result.notice}`);
         } catch {
           if (seq === planRequestSeqRef.current) {
             setIsPlaying(false);
@@ -589,7 +620,7 @@ export function App() {
       setCurrentTime(0);
       setIsPlaying(true);
       if (!usePipelineApi) {
-        setPlannerNotice(`Loaded live clause #${clause.cue_index} into studio preview (offline planner).`);
+        setPlannerNotice(`Separate unvalidated Studio preview for clause #${clause.cue_index} (offline planner), not authoritative live signing.`);
       }
     },
     [usePipelineApi],
@@ -658,6 +689,7 @@ export function App() {
   }, [videoUrl, invalidatePlanRequest]);
 
   const changePlayerView = useCallback((next: boolean) => {
+    if (next) setAutoLivePreview(false);
     videoRef.current?.pause(); setIsPlaying(false); setIsRigReady(false); setEducatorRenderError(null);
     if (!next && currentTimeRef.current > plan.duration_sec) { currentTimeRef.current = plan.duration_sec; setCurrentTime(plan.duration_sec); }
     if (next) setPlaybackRate(prev => prev > 1.5 ? 1 : prev);
@@ -665,7 +697,7 @@ export function App() {
     const url = new URL(window.location.href);
     if (next) url.searchParams.set('view', 'educator'); else url.searchParams.delete('view');
     window.history.replaceState(null, '', url);
-  }, [plan.duration_sec]);
+  }, [plan.duration_sec, setAutoLivePreview]);
   const handleEducatorMetadata = useCallback((el: HTMLVideoElement) => {
     if (!Number.isFinite(el.duration) || el.duration <= 0) return;
     setVideoDuration(el.duration); setEducatorPlaybackError(null);
@@ -834,20 +866,20 @@ export function App() {
           <button type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
           <span className="pill-badge pill-badge--teal">
             <span className="status-dot status-dot--teal" aria-hidden="true" />
-            {plan.source_language_label}
+            {autoLiveEnabled ? 'Live stream' : plan.source_language_label}
           </span>
           <span className="pill-badge pill-badge--muted">
-            {plan.translation_backend}
+            {autoLiveEnabled ? 'Captured-only preview' : plan.translation_backend}
           </span>
           <span className="pill-badge pill-badge--amber" title="Honest accuracy boundary">
-            <AlertTriangle size={12} /> Baseline Preview
+            <AlertTriangle size={12} /> {autoLiveEnabled ? 'Unvalidated live preview' : 'Baseline Preview'}
           </span>
         </div>
       </header>
 
       <main className="studio-grid">
         {/* LEFT COLUMN: Cinema Stage + Transport Dock + Timeline Inspector */}
-        <section className="stage-column" aria-label="Caption box preview stage">
+        {activeTab === 'live' && autoLiveEnabled ? <LiveAvatarViewport queue={liveQueue} onDisable={()=>setAutoLivePreview(false)}/> : <section className="stage-column" aria-label="Caption box preview stage">
           <div
             className={`stage-viewport ${videoUrl ? 'has-video' : ''}`}
           >
@@ -1128,7 +1160,7 @@ export function App() {
               })}
             </div>
           </div>
-        </section>
+        </section>}
 
         {/* RIGHT COLUMN: Tabbed Inspector Rail */}
         <aside className="controls-column" aria-label="Studio controls">
@@ -1310,11 +1342,10 @@ export function App() {
               className="tab-stack"
             >
               {plannerNotice && <div className="notice-banner notice-banner--amber" role="status">{plannerNotice}</div>}
-              <LiveStreamPanel
-                onSelectClause={(clause) => {
-                  void handleSelectStreamClause(clause);
-                }}
-              />
+              <LiveStreamPanel autoPreviewEnabled={autoLiveEnabled} onAutoPreviewChange={setAutoLivePreview}
+                onStreamEvent={liveQueue.accept} registerPlanRequester={registerLiveRequester}
+                onSelectClause={autoLiveEnabled || videoUrl ? undefined : (clause) => { void handleSelectStreamClause(clause); }}/>
+              {!autoLiveEnabled && videoUrl && <p className="helper-note">Remove the lesson video before creating a separate unvalidated Studio preview from a live clause.</p>}
             </div>
           )}
 

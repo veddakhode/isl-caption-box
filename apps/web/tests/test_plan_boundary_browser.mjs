@@ -55,7 +55,7 @@ try {
   await page.getByRole('tab',{name:'Live L4'}).click();
   await page.getByRole('textbox',{name:'Manual caption chunk'}).fill('synthetic');
   await page.getByRole('button',{name:'Send chunk'}).click();
-  await page.getByRole('button',{name:'Select clause 1'}).click();
+  await page.getByRole('button',{name:'Generate separate unvalidated Studio preview for clause 1'}).click();
   await page.getByText(/Live clause rejected/).waitFor();
   assert.equal(await page.evaluate(()=>window.__ISL_EXPORT_API__.getDuration()),fixture.duration_sec);
   assert.deepEqual(faults,[]);

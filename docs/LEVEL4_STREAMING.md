@@ -205,3 +205,26 @@ node scripts/stream_overlay.mjs \
 Tests:
 - `node --experimental-strip-types tests/test_live_avatar_queue.mjs` (pure controller unit assertions).
 - `ISL_TEST_API_URL=http://127.0.0.1:8189 ISL_TEST_WEB_PORT=5189 node tests/test_live_avatar_queue_browser.mjs` (real loopback API with an already-permitted local SECOND capture, allowed browser origin `http://127.0.0.1:5189`, Playwright Chromium installed). The harness uses synthetic speech, the shared full CaptionPlan validator and real queue transport; it does not establish production-stage playback or native signer quality.
+
+### Opt-in authoritative live avatar viewport
+
+In Studio's Live L4 panel, choose **Enable live avatar preview (resets stream)**.
+This explicitly pauses the mic and clears the previous live session history;
+automatic preview only consumes subsequently emitted authoritative cues. The
+separate stage shows original captions, built-in captured-motion preview when
+available, and text-only when missing, mismatched, or rendering fails. It cannot
+seek or export a live cue as the Studio lesson. Pause/Resume only affects preview,
+not incoming captions. The backlog remains visible; on missed cues or exceeded
+limits, preview visibly halts and finalized captions remain available. Reset the
+stream to restart from its new generation. Disable, disconnect, switch tabs, or
+enter Digital Educator to cancel previews and return to your existing Studio plan.
+Older servers without the stream generation contract remain captions-only.
+
+Outside automatic mode users can explicitly generate a **separate unvalidated
+Studio preview** from a finalized clause (without a lesson video loaded); this
+separate manual preview is not the authoritative emitted signing clip. No
+automatic preview re-runs translation or falls back to procedural motion. The
+default automatic renderer is the built-in preview rig only. Each captured cue
+has its own renderer/clock lifetime and matching completion identity; this
+prioritizes cancellation safety over cross-cue render reuse and does not claim
+real-time latency or linguistic validity.
