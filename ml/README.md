@@ -12,7 +12,7 @@ Landmark QC uses `landmark_contract: observed_points_v1`. Binary confidence > 0 
 
 Checkpoint parameter shapes stay unchanged, but earlier learned behavior/losses cannot be considered corrected. Keep older runs untouched. Retrain both stages into a **new output directory** with reviewed data and held-out validation. Stage 2 rejects legacy Stage-1 checkpoints by default; `--allow-legacy-vqvae` is an explicit experimental-only override and records the legacy source contract.
 
-CPU regressions use synthetic landmarks and small models: `pip install -e 'ml[train,pose,dev]'` then `pytest ml/tests`.
+CPU regressions use synthetic landmarks and small models. From the repository root, install the local sibling pipeline package as well as ML: `python -m pip install -e packages/pipeline -e 'ml[train,pose,dev]'`, then `python -m pytest ml/tests`. For a CPU-only Torch environment, install the CPU wheel first (as in CI).
 
 ## Architecture Overview
 
@@ -67,6 +67,15 @@ Core provenance/config tooling has **zero** required dependencies (Python 3.11+)
 ```bash
 pip install -e ml
 ```
+
+The optional [held-out preflight](../docs/EXPERIMENTAL_HELDOUT_PREFLIGHT.md) and [selection contract](../docs/EXPERIMENTAL_HELDOUT_SELECTION.md) use the versioned `ConsentLedger` from this repository's pipeline package. Install both **from the same checkout**, not an unrelated package from a package index. These offline helpers do not need Torch:
+
+```bash
+python -m pip install -e packages/pipeline -e ml
+python -c "from isl_caption.qa_governance import ConsentLedger"
+```
+
+Without the pipeline package the gate fails closed; a license-valid manifest alone is not a held-out evaluation. To run the dependency-light held-out tests, install `ml[dev]` instead of bare `ml` and run `python -m pytest ml/tests/test_evaluation_gate.py ml/tests/test_heldout_selection.py`.
 
 Install optional GPU / dataset packages when ready to train:
 
