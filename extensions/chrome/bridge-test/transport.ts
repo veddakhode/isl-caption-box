@@ -80,16 +80,22 @@ export class FixtureTransport {
   #closed=false;
   #active:AbortController|null=null;
   readonly #fetch:typeof fetch;
-  constructor(fetcher:typeof fetch=fetch){this.#fetch=fetcher;}
+  readonly #diagnose:(code:string)=>void;
+  constructor(fetcher:typeof fetch=fetch,diagnose:(code:string)=>void=()=>{}){this.#fetch=fetcher;this.#diagnose=diagnose;}
   close(){this.#closed=true;this.#active?.abort();this.#active=null;this.#token=null;}
   async #request(endpoint:string,body:unknown,controller:AbortController,limit:number){
     if(this.#closed||controller.signal.aborted)throw Error('cancelled');
-    const response=await this.#fetch(API+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
-      signal:controller.signal,credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer'});
+    const stage=endpoint.split('/').at(-1);
+    this.#diagnose(`${stage}:request`);
+    let response:Response;
+    try{response=await this.#fetch(API+endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),
+      signal:controller.signal,credentials:'omit',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer'});}
+    catch{this.#diagnose(`${stage}:network_failed`);throw Error('unavailable');}
+    this.#diagnose(`${stage}:http_${response.status}`);
     if(!response.ok){await response.body?.cancel().catch(()=>{});throw Error('api_unavailable');}
     const data=await readBoundedStreamPlanResponse(response,limit);
     if(this.#closed||controller.signal.aborted||!data)throw Error('unavailable');
-    return data;
+    this.#diagnose(`${stage}:decoded`);return data;
   }
   async next(sample:string,sequence:number):Promise<FixtureResult|null>{
     if(this.#closed||this.#active||!allowed(sample)||sequence!==this.#index+1||sequence>8)return null;
@@ -99,7 +105,7 @@ export class FixtureTransport {
       if(!this.#token){
         const session=await this.#request('/api/stream-session',{},controller,SMALL);
         if(!record(session)||!validToken(session.session_id))throw Error('invalid_session');
-        this.#token=session.session_id;
+        this.#token=session.session_id;this.#diagnose("session_valid");
       }
       const token=this.#token,source=FIXTURES[sample];
       const response=await this.#request('/api/stream-chunk',{session_id:token,text:source,chunk_kind:'final',
@@ -107,7 +113,7 @@ export class FixtureTransport {
       if(!record(response)||response.session_id!==token||response.stream_generation!==0||response.flushed!==true||
          response.pending_text!==''||!Array.isArray(response.emitted)||response.emitted.length!==1||
          !validClause(response.emitted[0],source,sequence))throw Error('bad_emission');
-      const c=response.emitted[0];
+      const c=response.emitted[0];this.#diagnose("emission_valid");
       const preview=await this.#request('/api/stream-plan',{session_id:token,stream_generation:0,cue_index:sequence,fps:FPS},controller,LIMIT);
       if(!record(preview)||preview.stream_generation!==0||preview.cue_index!==sequence||preview.cue_id!==c.cue_id||
          preview.source_text!==source||preview.english_text!==source)throw Error('bad_preview');
@@ -119,8 +125,11 @@ export class FixtureTransport {
       }else if(preview.render_status!=='text_only'||preview.plan!==null)throw Error('bad_fallback');
       const json=JSON.stringify(result);
       if(json.includes(token)||json.length>LIMIT||!validateViewerResult(result,sequence)||this.#closed||controller.signal.aborted)throw Error('rejected');
-      this.#index=sequence;return result;
-    }catch{this.close();return null;}
+      this.#index=sequence;this.#diagnose("result_valid");return result;
+    }catch(error){
+      const code=error instanceof Error&&['cancelled','unavailable','api_unavailable','invalid_session','bad_emission','bad_preview','bad_plan','bad_fallback','rejected'].includes(error.message)?error.message:'other';
+      this.#diagnose(`failed:${code}`);this.close();return null;
+    }
     finally{clearTimeout(timeout);if(this.#active===controller)this.#active=null;}
   }
 }

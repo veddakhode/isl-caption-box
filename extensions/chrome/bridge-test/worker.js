@@ -3,6 +3,10 @@
 importScripts('proof-protocol.js','transport.js');
 const P=globalThis.ISL_PROOF_PROTOCOL;
 const tabs=new Map();
+// Proof-only, fixed bounded stage codes, no request body, Origin value or capability.
+const diagnostic=[];
+globalThis.ISL_B1_TEST_DIAGNOSTIC=diagnostic;
+function trace(code){if(diagnostic.length>=40)diagnostic.shift();diagnostic.push(code);}
 const MAX_TABS=8, MAX_CANDIDATES=4;
 const newId=()=>crypto.randomUUID();
 function send(port,message){try{port.postMessage(message);return true;}catch{return false;}}
@@ -26,7 +30,7 @@ function acceptTop(port,top){
   const old=tabs.get(top.tabId);
   if(old)clear(old);
   if(tabs.size>=MAX_TABS){refuse(port,'proof_capacity');return;}
-  const state={top,port,epoch:newId(),instance:newId(),candidates:new Map(),selected:null,pending:null,lastSequence:0,delivered:false,timer:null,transport:new BridgeTransport.FixtureTransport()};
+  const state={top,port,epoch:newId(),instance:newId(),candidates:new Map(),selected:null,pending:null,lastSequence:0,delivered:false,timer:null,transport:new BridgeTransport.FixtureTransport(fetch,trace)};
   tabs.set(top.tabId,state);
   state.timer=setTimeout(()=>clear(state),10000);
   port.onDisconnect.addListener(()=>clear(state));
@@ -50,11 +54,11 @@ function acceptTop(port,top){
     if(message?.type==='FIXTURE'&&scoped(message,state,['type','epoch','instance','candidateId','sequence','sample'])&&
        P.sequence(message.sequence)&&message.sequence<=8&&state.selected?.id===message.candidateId&&!state.pending&&
        message.sequence===state.lastSequence+1&&['second','unknown'].includes(message.sample)){
-      state.pending=message.sequence;state.delivered=false;
+      state.pending=message.sequence;state.delivered=false;trace("fixture_accepted");
       state.transport.next(message.sample,message.sequence).then(result=>{
         if(!validState(state)||state.pending!==message.sequence)return;
         if(!result){clear(state);return;}
-        state.delivered=true;state.timer=setTimeout(()=>clear(state),3000);
+        state.delivered=true;trace("viewer_send");state.timer=setTimeout(()=>clear(state),3000);
         if(!send(state.selected.port,{type:'FIXTURE_RESULT',epoch:state.epoch,instance:state.instance,
           candidateId:state.selected.id,sequence:message.sequence,result}))clear(state);
       },()=>clear(state));
@@ -83,7 +87,7 @@ function acceptViewer(port,identity){
     if(state.selected===candidate&&state.delivered&&message?.type==='PROOF_ACK'&&
        scoped(message,state,['type','epoch','instance','candidateId','sequence'])&&
        message.candidateId===candidate.id&&P.sequence(message.sequence)&&state.pending===message.sequence){
-      state.lastSequence=message.sequence;state.pending=null;state.delivered=false;
+      trace("viewer_ack");state.lastSequence=message.sequence;state.pending=null;state.delivered=false;
       clearTimeout(state.timer);state.timer=null;
       send(state.port,{type:'ACK',epoch:state.epoch,instance:state.instance,candidateId:candidate.id,sequence:message.sequence});
       return;

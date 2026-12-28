@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--delay-ms", type=int, default=0)
     parser.add_argument("--request-marker", type=Path)
+    parser.add_argument("--audit-marker", type=Path)
     args = parser.parse_args()
     if not re.fullmatch(r"chrome-extension://[a-p]{32}", args.origin):
         raise SystemExit("exact extension origin required")
@@ -35,9 +36,15 @@ def main():
 
         @app.middleware("http")
         async def exact_fixture_origin(request, call_next):
-            if request.headers.get("origin") != args.origin:
-                return JSONResponse({"detail": "fixture origin rejected"}, status_code=403)
             paths = {"/api/stream-session": "session", "/api/stream-chunk": "chunk", "/api/stream-plan": "plan"}
+            actual_origin = request.headers.get("origin")
+            if args.audit_marker and request.url.path in paths:
+                origin_status = "exact" if actual_origin == args.origin else "missing" if actual_origin is None else "opaque" if actual_origin == "null" else "different"
+                method = request.method if request.method in {"POST", "OPTIONS", "GET"} else "other"
+                with args.audit_marker.open("a") as marker:
+                    marker.write(f"{paths[request.url.path]}:{method}:{origin_status}\n")
+            if actual_origin != args.origin:
+                return JSONResponse({"detail": "fixture origin rejected"}, status_code=403)
             if args.request_marker and request.url.path in paths:
                 with args.request_marker.open("a") as marker:
                     marker.write(paths[request.url.path] + "\n")  # test synchronization only; no payloads or tokens

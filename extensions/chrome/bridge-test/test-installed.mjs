@@ -10,12 +10,13 @@ import { chromium } from '../../../apps/web/node_modules/playwright/index.mjs';
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'isl-proof-installed-'));
 const extension=path.join(temp,'extension');
 const marker=path.join(temp,'plan-marker');
+const auditMarker=path.join(temp,'audit-marker');
 const trace=()=>fs.existsSync(marker)?fs.readFileSync(marker,'utf8').trim().split('\n').filter(Boolean):[];
 const planCalls=()=>trace().filter(line=>line==='plan').length;
 const main='https://www.youtube.com/watch?v=isl-bridge-proof';
 const mobile='https://m.youtube.com/watch?v=isl-bridge-proof';
 const fixture='<!doctype html><html><body><div data-isl-bridge-proof>Local synthetic fixture only</div><iframe id="hostile-sibling" srcdoc="<p>Sibling</p>"></iframe></body></html>';
-let context,server;
+let context,server,workerForDiagnostic,pageForDiagnostic;
 const manifest=process.env.ISL_B1_LOCAL_MANIFEST;
 const python=process.env.ISL_B1_PYTHON||'python';
 try{
@@ -53,7 +54,7 @@ try{
       }
     });
   });
-  const page=context.pages()[0]||await context.newPage();
+  const page=context.pages()[0]||await context.newPage();pageForDiagnostic=page;
   await page.goto(main);
   const start=page.locator('#isl-proof-start'),topStatus=page.locator('#isl-proof-top-status');
   await start.waitFor({timeout:15_000}).catch(()=>{throw Error('B1 BLOCKED: actual unpacked extension content script did not load in this Chromium. Full extension-capable browser required.');});
@@ -62,11 +63,11 @@ try{
   assert.equal(await page.locator('#isl-proof-viewer').count(),0,'untrusted page click cannot start proof');
   await start.click();
   const activeWorker=context.serviceWorkers()[0]||await context.waitForEvent('serviceworker',{timeout:10_000});
-  assert.ok(activeWorker.url().startsWith('chrome-extension://'),'actual extension worker is required');
+  assert.ok(activeWorker.url().startsWith('chrome-extension://'),'actual extension worker is required');workerForDiagnostic=activeWorker;
   await page.waitForFunction(()=>document.querySelector('#isl-proof-top-status')?.dataset.state==='bound',undefined,{timeout:15_000});
   const origin=activeWorker.url().split('/').slice(0,3).join('/');
   assert.match(origin,/^chrome-extension:\/\/[a-p]{32}$/);
-  server=spawn(python,[fileURLToPath(new URL('fixture_api.py',import.meta.url)),'--origin',origin,'--delay-ms','1200','--request-marker',marker,
+  server=spawn(python,[fileURLToPath(new URL('fixture_api.py',import.meta.url)),'--origin',origin,'--delay-ms','1200','--request-marker',marker,'--audit-marker',auditMarker,
     ...(manifest?['--manifest',manifest]:[])],{env:{...process.env,PYTHONPATH:path.resolve(fileURLToPath(new URL('../../../packages/pipeline',import.meta.url)))},stdio:['ignore','ignore','pipe']});
   let serverFailed=false;server.on('exit',()=>{serverFailed=true;});
   for(let i=0;i<80;i++){
@@ -184,6 +185,13 @@ try{
   assert.equal(planCalls(),beforeMidFlight+1,'no post-navigation retries');
   assert.equal(external.filter(url=>!url.endsWith('/favicon.ico')).length,0,'No external page/network used');
   console.log(manifest?'B1 ACTUAL installed Chromium + authorized local SECOND capture transport passed; no playback or native validation.':'B1 ACTUAL installed Chromium + synthetic neutral fixture API transport passed; not captured sign data, no playback or native validation.');
+}catch(error){
+  const audit=fs.existsSync(auditMarker)?fs.readFileSync(auditMarker,'utf8').trim().split('\n').slice(-20):[];
+  let worker=[],status='unavailable';
+  try{worker=await Promise.race([workerForDiagnostic?.evaluate(()=>globalThis.ISL_B1_TEST_DIAGNOSTIC?.slice()||[])||[],new Promise(r=>setTimeout(()=>r([]),2000))]);}catch{}
+  try{status=await pageForDiagnostic?.locator('#isl-proof-top-status').getAttribute('data-state',{timeout:1000})||'unavailable';}catch{}
+  console.error('B1 fixed diagnostics (no payload or capability):',JSON.stringify({audit,worker,status}));
+  throw error;
 }finally{
   if(context)await context.close();
   if(server){server.kill();await new Promise(r=>{server.once('exit',r);setTimeout(r,1000);});}

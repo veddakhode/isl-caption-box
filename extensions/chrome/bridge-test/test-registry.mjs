@@ -20,7 +20,7 @@ function system(){
     close(){this.closed=true;}
     next(sample,sequence){return new Promise(resolve=>pending.push({sample,sequence,resolve,transport:this}));}
   }
-  const context=vm.createContext({chrome,URL,crypto:{randomUUID},console,setTimeout,clearTimeout,
+  const context=vm.createContext({chrome,URL,crypto:{randomUUID},console,setTimeout,clearTimeout,fetch,
     BridgeTransport:{FixtureTransport:StubTransport}});
   context.importScripts=(...names)=>{for(const name of names)if(name==='proof-protocol.js')vm.runInContext(read('../proof/'+name),context);};
   vm.runInContext(read('worker.js'),context);
