@@ -163,6 +163,9 @@ jobs:
       - name: Run unified repository verifier
         run: node tests/verify_repo.mjs
 
+      - name: Test offline signing fallbacks (Node 24)
+        run: node tests/test_offline_reliability.mjs
+
   license-audit:
     name: License and commercial-safety audit
     runs-on: ubuntu-latest

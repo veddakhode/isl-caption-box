@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import re
 from typing import Any
@@ -261,6 +261,11 @@ class TranslationResult:
     translations: list[str]
     warnings: list[str]
     detector_backend: str = "unicode_heuristic"
+    # Distinguishes actually translated cues from source text retained for display.
+    cue_translation_available: list[bool] = field(default_factory=list)
+
+    def can_gloss(self, index: int) -> bool:
+        return self.cue_translation_available[index]
 
 
 def list_languages(include_alternates: bool = True) -> list[dict[str, Any]]:
@@ -627,13 +632,17 @@ def translate_texts(
             translations=list(texts),
             warnings=warnings,
             detector_backend=detector_backend,
+            cue_translation_available=[True] * len(texts),
         )
 
     if prefer_neural and texts:
         neural_out, neural_warning = _try_indictrans2(texts, resolved_lang)
         if neural_warning:
             warnings.append(neural_warning)
-        if neural_out is not None:
+        if neural_out is not None and len(neural_out) == len(texts) and all(
+            isinstance(out, str) and (out.strip() or not source.strip())
+            for source, out in zip(texts, neural_out)
+        ):
             return TranslationResult(
                 source_language=resolved_lang,
                 source_language_label=info.label,
@@ -641,13 +650,18 @@ def translate_texts(
                 translations=neural_out,
                 warnings=warnings,
                 detector_backend=detector_backend,
+                cue_translation_available=[True] * len(texts),
             )
+        if neural_out is not None:
+            warnings.append("Neural translation returned invalid cue count or empty output; using fallback.")
 
     translated: list[str] = []
     matched_count = 0
+    available: list[bool] = []
     for text in texts:
         out_text, matched = _heuristic_translate_one(text, resolved_lang)
         translated.append(out_text)
+        available.append(matched)
         if matched:
             matched_count += 1
 
@@ -657,7 +671,7 @@ def translate_texts(
         f"using heuristic_fallback ({matched_count}/{len(texts)} cue(s) matched the tiny demo phrase table"
     )
     if unmatched_count > 0:
-        warning_msg += f", {unmatched_count} passed through unchanged — install extras [indic] and set INDICTRANS2_CT2_DIR or INDICTRANS2_AUTO_DOWNLOAD=1 for neural MT)."
+        warning_msg += f", {unmatched_count} retained as text only (no signing) — install extras [indic] and set INDICTRANS2_CT2_DIR or INDICTRANS2_AUTO_DOWNLOAD=1 for neural MT)."
     else:
         warning_msg += "; this is NOT neural MT)."
     warnings.append(warning_msg)
@@ -669,4 +683,5 @@ def translate_texts(
         translations=translated,
         warnings=warnings,
         detector_backend=detector_backend,
+        cue_translation_available=available,
     )

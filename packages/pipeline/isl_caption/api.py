@@ -13,8 +13,8 @@ from .asr_streaming import (
     L4_DEFAULT_MAX_WORDS,
     get_asr_capabilities,
 )
-from .gloss import gloss_cue
-from .lexicon import Lexicon, is_non_commercial_license
+from .gloss import gloss_for_translation, pose_preview_warnings
+from .lexicon import Lexicon
 from .pose_io import build_plan
 from .schema import Cue, SCHEMA_VERSION
 from .streaming import StreamingSessionManager
@@ -90,6 +90,8 @@ def create_app(
 
     def _resolve_lexicon(req_allow_nc: bool | None) -> Lexicon:
         effective = lexicon.allow_non_commercial if req_allow_nc is None else req_allow_nc
+        if effective and not lexicon.allow_non_commercial:
+            raise ValueError("Non-commercial assets require server startup in research mode.")
         if effective == lexicon.allow_non_commercial:
             return lexicon
         return Lexicon(
@@ -123,11 +125,13 @@ def create_app(
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
+        summary = lexicon.summary()
         return {
             "status": "ok",
             "schema_version": SCHEMA_VERSION,
-            "lexicon_entries": lexicon.summary()["total_entries"],
-            "local_lexicon_entries": len(lexicon.local_entries),
+            "lexicon_entries": summary["total_entries"],
+            "local_lexicon_entries": summary["local_count"],
+            "loaded_local_lexicon_entries": summary["loaded_local_count"],
             "translation_neural_available": is_neural_translation_available(),
         }
 
@@ -153,8 +157,6 @@ def create_app(
                 detail=f"Lexicon entry not found for gloss: {gloss!r}",
             )
         meta = entry.to_metadata()
-        commercial_safe = not is_non_commercial_license(entry.license)
-        meta["commercial_safe"] = commercial_safe
         meta["attribution"] = f"{entry.source_dataset} ({entry.license})"
         return meta
 
@@ -169,12 +171,12 @@ def create_app(
                 prefer_neural=payload.prefer_neural,
             )
             warnings: list[str] = list(tr.warnings)
-            warnings.extend(active_lex.warnings)
-
             cues: list[Cue] = []
-            for raw_cue, eng_text in zip(raw_cues, tr.translations):
-                gloss_res = gloss_cue(
+            for index, (raw_cue, eng_text) in enumerate(zip(raw_cues, tr.translations)):
+                available = tr.can_gloss(index)
+                gloss_res = gloss_for_translation(
                     eng_text,
+                    available=available,
                     start_sec=raw_cue.start_sec,
                     end_sec=raw_cue.end_sec,
                     lexicon=active_lex,
@@ -185,13 +187,16 @@ def create_app(
                     start_sec=raw_cue.start_sec,
                     end_sec=raw_cue.end_sec,
                     source_text=raw_cue.text,
-                    english_text=eng_text,
+                    english_text=eng_text if available else "",
                     gloss_tokens=gloss_res.tokens,
                     nmm_markers=gloss_res.nmm_markers,
                 )
                 cue.validate()
                 cues.append(cue)
 
+            warnings.extend(active_lex.warnings)
+            warnings.extend(pose_preview_warnings([token for cue in cues for token in cue.gloss_tokens]))
+            warnings = list(dict.fromkeys(warnings))
             duration_sec = round(max((cue.end_sec for cue in cues), default=0.0), 4)
             return {
                 "version": SCHEMA_VERSION,
@@ -419,14 +424,7 @@ def create_app(
         suffix = Path(file.filename or "").suffix.lower().lstrip(".")
         fmt = suffix if suffix in {"srt", "vtt"} else "auto"
         try:
-            active_lex = (
-                lexicon
-                if allow_non_commercial_form == lexicon.allow_non_commercial
-                else Lexicon(
-                    manifest_path=lexicon_manifest,
-                    allow_non_commercial=allow_non_commercial_form,
-                )
-            )
+            active_lex = _resolve_lexicon(allow_non_commercial_form)
             plan = build_plan(
                 text,
                 source_lang=source_lang,

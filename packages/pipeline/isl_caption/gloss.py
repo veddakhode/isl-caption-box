@@ -856,8 +856,9 @@ def gloss_cue(
         if lexicon is not None:
             pose_source = lexicon.resolve_pose_source(item.lemma)
         else:
-            # Without a lexicon instance, non-ASCII or long uncommon tokens default conservatively.
-            pose_source = "procedural_baseline" if _is_ascii_word(item.lemma) else "fingerspell_placeholder"
+            # Without a local lexicon only the actual built-in preview bank is available.
+            from .lexicon import PROCEDURAL_BASELINE_BANK
+            pose_source = "procedural_baseline" if item.lemma in PROCEDURAL_BASELINE_BANK else "fingerspell_placeholder"
         final_type: TokenType = token_type
         if pose_source == "fingerspell_placeholder" and token_type == "sign":
             final_type = "fingerspell"
@@ -866,6 +867,27 @@ def gloss_cue(
 
     tokens = _allocate_token_timings(resolved, start_sec=start_sec, end_sec=end_sec)
     return GlossResult(tokens=tokens, nmm_markers=nmm_markers)
+
+
+
+def gloss_for_translation(text: str, *, available: bool, start_sec: float,
+                          end_sec: float, lexicon: LexiconLookup | None) -> GlossResult:
+    """Do not gloss untranslated source text as if it were English."""
+    if not available:
+        return GlossResult(tokens=[], nmm_markers=["neutral"])
+    return gloss_cue(text, start_sec=start_sec, end_sec=end_sec, lexicon=lexicon)
+
+
+def pose_preview_warnings(tokens: list[GlossToken]) -> list[str]:
+    """Share honest warnings across the batch planner, translate and streaming APIs."""
+    procedural = sum(t.pose_source == "procedural_baseline" for t in tokens)
+    unknown = sum(t.pose_source == "fingerspell_placeholder" for t in tokens)
+    warnings: list[str] = []
+    if procedural:
+        warnings.append(f"{procedural} token(s) use procedural_baseline preview poses, not verified native ISL signing.")
+    if unknown:
+        warnings.append(f"{unknown} out-of-vocabulary token(s) are text-only (fingerspell_placeholder); no verified sign is available.")
+    return warnings
 
 
 def gloss_text(text: str, lexicon: LexiconLookup | None = None) -> GlossResult:

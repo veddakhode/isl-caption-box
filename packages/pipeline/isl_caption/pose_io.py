@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 from typing import Sequence
 
-from .gloss import gloss_cue
+from .gloss import gloss_for_translation, pose_preview_warnings
 from .lexicon import Lexicon, NEUTRAL_IDLE_POSE, _load_json_keyframes
 from .mediapipe_retarget import (
     is_holistic_frame_dict,
@@ -338,7 +338,7 @@ def _build_frames(cues: list[Cue], duration_sec: float, fps: int, lexicon: Lexic
         idle = apply_nmm_and_idle(NEUTRAL_IDLE_POSE, 0.0, "neutral", ("neutral",), in_cue=False)
         return [PoseFrame(t=0.0, cue_id=None, active_gloss=None, active_token_type=None, pose=idle)]
 
-    frame_count = max(1, int(round(duration_sec * fps)) + 1)
+    frame_count = max(1, math.ceil(duration_sec * fps) + 1)
     frames: list[PoseFrame] = []
     max_blend = 0.25
     gap_transition = 0.25
@@ -382,7 +382,8 @@ def _build_frames(cues: list[Cue], duration_sec: float, fps: int, lexicon: Lexic
                     raw_pose = lerp_pose(NEUTRAL_IDLE_POSE, raw_pose, alpha)
                 # Otherwise, _sample_cue_gap_pose already anticipated smoothly to start_pose at cue.start_sec.
 
-        posed = apply_nmm_and_idle(raw_pose, t, tok.nmm, cue.nmm_markers, in_cue=True)
+        is_placeholder = tok.pose_source == "fingerspell_placeholder"
+        posed = apply_nmm_and_idle(raw_pose, t, tok.nmm, cue.nmm_markers, in_cue=not is_placeholder)
         frames.append(
             PoseFrame(
                 t=t,
@@ -426,27 +427,17 @@ def build_plan(
     )
 
     warnings: list[str] = list(tr.warnings)
-    warnings.extend(lex.warnings)
-
     cues: list[Cue] = []
-    procedural_count = 0
-    fingerspell_count = 0
-    lexicon_count = 0
 
-    for raw_cue, eng_text in zip(raw_cues, tr.translations):
-        gloss_res = gloss_cue(
+    for index, (raw_cue, eng_text) in enumerate(zip(raw_cues, tr.translations)):
+        available = tr.can_gloss(index)
+        gloss_res = gloss_for_translation(
             eng_text,
+            available=available,
             start_sec=raw_cue.start_sec,
             end_sec=raw_cue.end_sec,
             lexicon=lex,
         )
-        for token in gloss_res.tokens:
-            if token.pose_source == "lexicon":
-                lexicon_count += 1
-            elif token.pose_source == "procedural_baseline":
-                procedural_count += 1
-            else:
-                fingerspell_count += 1
         cues.append(
             Cue(
                 id=f"cue-{raw_cue.index:04d}",
@@ -454,26 +445,23 @@ def build_plan(
                 start_sec=raw_cue.start_sec,
                 end_sec=raw_cue.end_sec,
                 source_text=raw_cue.text,
-                english_text=eng_text,
+                english_text=eng_text if available else "",
                 gloss_tokens=gloss_res.tokens,
                 nmm_markers=gloss_res.nmm_markers,
             )
         )
 
-    if procedural_count > 0:
-        warnings.append(
-            f"{procedural_count} token(s) use procedural_baseline preview poses (not verified Deaf-signer motion capture); "
-            "import CC BY 4.0 INCLUDE/custom captures into data/lexicon/manifest.json for production signing."
-        )
-    if fingerspell_count > 0:
-        warnings.append(
-            f"{fingerspell_count} out-of-vocabulary token(s) use fingerspell_placeholder framing (not verified 36-symbol ISL fingerspelling)."
-        )
-    if lexicon_count == 0 and raw_cues:
-        warnings.append("No local CC BY 4.0 lexicon .pose/JSON entries matched this plan.")
+    tokens = [token for cue in cues for token in cue.gloss_tokens]
+    warnings.extend(pose_preview_warnings(tokens))
+    if not any(token.pose_source == "lexicon" for token in tokens) and raw_cues:
+        warnings.append("No local lexicon captures matched this plan.")
 
     duration_sec = round(max((cue.end_sec for cue in cues), default=0.0), 4)
     frames = _build_frames(cues, duration_sec=duration_sec, fps=fps, lexicon=lex)
+
+    # Capture warnings emitted by lazy loading during gloss/pose resolution.
+    warnings.extend(lex.warnings)
+    warnings = list(dict.fromkeys(warnings))
 
     plan = CaptionPlan(
         source_language=tr.source_language,

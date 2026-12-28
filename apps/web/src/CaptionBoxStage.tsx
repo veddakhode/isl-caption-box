@@ -174,8 +174,8 @@ function resolveCueSnapshot(
 }
 
 function poseSourceLabel(source: PoseSource): { text: string; isLexicon: boolean } {
-  if (source === 'lexicon') return { text: 'Lexicon Pose', isLexicon: true };
-  if (source === 'fingerspell_placeholder') return { text: 'Fingerspell Preview', isLexicon: false };
+  if (source === 'lexicon') return { text: 'Capture · Unvalidated', isLexicon: true };
+  if (source === 'fingerspell_placeholder') return { text: 'Sign unavailable · Text only', isLexicon: false };
   return { text: 'Baseline Preview', isLexicon: false };
 }
 
@@ -1174,7 +1174,9 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     }, [exportMode, isPlaying, videoElement, currentTimeRef, renderSceneAtTime]);
 
     const nmmMeta = NMM_LABELS[overlay.nmm];
-    const sourceMeta = poseSourceLabel(overlay.poseSource);
+    const sourceMeta = overlay.cue && !overlay.token
+      ? { text: 'Signing unavailable · Text only', isLexicon: false }
+      : poseSourceLabel(overlay.poseSource);
 
     return (
       <div
@@ -1198,7 +1200,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           >
             {sourceMeta.text}
           </span>
-          {showNmm && overlay.nmm !== 'neutral' && (
+          {showNmm && overlay.token && overlay.poseSource !== 'fingerspell_placeholder' && overlay.nmm !== 'neutral' && (
             <span className={`isl-nmm-badge isl-nmm-badge--${nmmMeta.tone}`}>
               {nmmMeta.badge} · {nmmMeta.cue}
             </span>
@@ -1245,7 +1247,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
             {overlay.cue ? overlay.cue.source_text : 'Ready — press Play to preview ISL caption box'}
           </p>
 
-          {overlay.cue && plan.source_language !== 'eng_Latn' && (
+          {overlay.cue?.english_text && plan.source_language !== 'eng_Latn' && (
             <p className="isl-subtitle-pivot">{overlay.cue.english_text}</p>
           )}
         </div>

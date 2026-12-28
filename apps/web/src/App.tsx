@@ -389,7 +389,7 @@ export function App() {
         return;
       }
       setApiState('online');
-      const countText = typeof data.lexicon_entries === 'number' ? `, ${data.lexicon_entries} signs` : '';
+      const countText = typeof data.lexicon_entries === 'number' ? `, ${data.lexicon_entries} configured entries (not validated signs)` : '';
       const modeText = data.translation_neural_available
         ? 'IndicTrans2 neural MT ready'
         : 'heuristic fallback mode (neural IndicTrans2 not installed)';

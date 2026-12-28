@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PIPELINE_DIR = REPO_ROOT / "packages" / "pipeline"
 
 try:
-    from isl_caption.lexicon import is_non_commercial_license
+    from isl_caption.lexicon import is_approved_commercial_license
     from isl_caption.qa_governance import (
         ConsentLedger,
         L5_QA_PASS_THRESHOLD,
@@ -29,7 +29,7 @@ try:
 except ImportError:
     if str(PIPELINE_DIR) not in sys.path:
         sys.path.insert(0, str(PIPELINE_DIR))
-    from isl_caption.lexicon import is_non_commercial_license  # noqa: E402
+    from isl_caption.lexicon import is_approved_commercial_license  # noqa: E402
     from isl_caption.qa_governance import (  # noqa: E402
         ConsentLedger,
         L5_QA_PASS_THRESHOLD,
@@ -108,14 +108,14 @@ def _audit_licenses(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
         commercial_safe_flag = entry.get("commercial_safe")
         if commercial_safe_flag is not None and not isinstance(commercial_safe_flag, bool):
             commercial_safe_flag = None
-        if is_non_commercial_license(license_str, commercial_ok=commercial_safe_flag):
+        if not is_approved_commercial_license(license_str, commercial_ok=commercial_safe_flag):
             flagged.append(
                 {
                     "id": entry_id,
                     "gloss": str(entry["gloss"]) if entry.get("gloss") is not None else None,
                     "license": license_str or None,
                     "commercial_safe": entry.get("commercial_safe"),
-                    "reason": "non_commercial_license_or_flag",
+                    "reason": "unknown_or_unapproved_commercial_license_or_flag",
                 }
             )
     return {

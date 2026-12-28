@@ -9,8 +9,10 @@ Honest labeling policy:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -41,6 +43,7 @@ class LexiconEntry:
     keyframes: list[tuple[float, PoseState]] = field(default_factory=list)
     pose_path: str | None = None
     notes: str = ""
+    commercial_safe: bool = True
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -51,6 +54,7 @@ class LexiconEntry:
             "keyframe_count": len(self.keyframes),
             "pose_path": self.pose_path,
             "notes": self.notes,
+            "commercial_safe": self.commercial_safe,
         }
 
 
@@ -59,6 +63,22 @@ def is_non_commercial_license(license_str: str, commercial_ok: bool | None = Non
     if commercial_ok is False:
         return True
     return bool(_NON_COMMERCIAL_RE.search(license_str or ""))
+
+
+_COMMERCIAL_LICENSES = frozenset({
+    "cc by 4.0", "cc-by-4.0", "cc-by-4", "cc by 4",
+    "cc0", "cc0 1.0", "cc0-1.0", "mit", "apache-2.0", "apache 2.0", "apache2",
+    "bsd-2-clause", "bsd-3-clause", "consented-commercial",
+    "custom-consented-commercial",
+})
+
+
+def is_approved_commercial_license(license_str: str, commercial_ok: bool | None = None) -> bool:
+    """Fail closed on absent, ambiguous, NC or otherwise unapproved license terms."""
+    return (
+        (commercial_ok is None or commercial_ok is True)
+        and re.sub(r"\s+", " ", license_str.strip().lower()) in _COMMERCIAL_LICENSES
+    )
 
 
 def _make_pose(
@@ -185,14 +205,15 @@ def _sample_keyframes(keyframes: list[tuple[float, PoseState]], progress: float)
         return keyframes[0][1]
     if u >= keyframes[-1][0]:
         return keyframes[-1][1]
-    for (t0, p0), (t1, p1) in zip(keyframes, keyframes[1:]):
-        if t0 <= u <= t1:
-            span = max(1e-6, t1 - t0)
-            local = (u - t0) / span
-            # Smooth cosine ease per segment inside a multi-keyframe sign.
-            eased = local * local * (3.0 - 2.0 * local)
-            return _lerp_pose_internal(p0, p1, eased)
-    return keyframes[-1][1]
+    # Keyframes are sorted on load. Avoid scanning every capture frame for every
+    # output frame (especially long, high-fps captures).
+    idx = bisect_right(keyframes, u, key=lambda frame: frame[0])
+    t0, p0 = keyframes[idx - 1]
+    t1, p1 = keyframes[idx]
+    span = max(1e-6, t1 - t0)
+    local = (u - t0) / span
+    eased = local * local * (3.0 - 2.0 * local)
+    return _lerp_pose_internal(p0, p1, eased)
 
 
 def _make_baseline(
@@ -660,6 +681,8 @@ class Lexicon:
     ) -> None:
         self.allow_non_commercial = allow_non_commercial
         self.local_entries: dict[str, LexiconEntry] = {}
+        self._local_candidates: dict[str, list[LexiconEntry]] = {}
+        self._failed_candidates: set[int] = set()
         self.baseline_entries: dict[str, LexiconEntry] = dict(PROCEDURAL_BASELINE_BANK)
         self.refused_entries: list[dict[str, str]] = []
         self.warnings: list[str] = []
@@ -698,6 +721,9 @@ class Lexicon:
             else "custom"
         )
 
+        self.local_entries.clear()
+        self._local_candidates.clear()
+        self._failed_candidates.clear()
         for item in iterable:
             if not isinstance(item, dict):
                 continue
@@ -712,8 +738,8 @@ class Lexicon:
                 if "commercial_safe" in item
                 else item.get("commercial_ok")
             )
-            if is_non_commercial_license(license_str, commercial_ok) and not allow_non_commercial:
-                reason = f"Refused lexicon entry '{gloss}' due to non-commercial license ({license_str or 'commercial_safe=False'})."
+            if not is_approved_commercial_license(license_str, commercial_ok) and not allow_non_commercial:
+                reason = f"Refused lexicon entry '{gloss}' due to unapproved commercial license ({license_str or 'unknown'})."
                 self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason})
                 self.warnings.append(reason)
                 continue
@@ -724,15 +750,27 @@ class Lexicon:
             resolved_pose_path: str | None = None
 
             if isinstance(item.get("keyframes"), list):
-                for idx, kf in enumerate(item["keyframes"]):
-                    t_val = float(kf.get("t", idx / max(1, len(item["keyframes"]) - 1)))
-                    kfs.append((t_val, PoseState.from_dict(kf.get("pose", kf))))
+                try:
+                    for idx, kf in enumerate(item["keyframes"]):
+                        t_val = float(kf.get("t", idx / max(1, len(item["keyframes"]) - 1)))
+                        if not math.isfinite(t_val) or not 0.0 <= t_val <= 1.0:
+                            raise ValueError("invalid keyframe timestamp")
+                        kfs.append((t_val, PoseState.from_dict(kf.get("pose", kf))))
+                except (AttributeError, TypeError, ValueError) as exc:
+                    self.warnings.append(f"Invalid inline pose for '{gloss}': {exc}")
+                    continue
             elif pose_file_rel:
                 pose_path = Path(str(pose_file_rel))
                 if not pose_path.is_absolute():
                     pose_path = manifest_dir / pose_path
+                # Manifest paths are local, but must not escape the manifest's asset root
+                # even via absolute paths or symlinks.
+                pose_path = pose_path.resolve()
+                if not pose_path.is_relative_to(manifest_dir.resolve()):
+                    self.warnings.append(f"Refused pose path outside manifest directory for '{gloss}'.")
+                    continue
                 resolved_pose_path = str(pose_path)
-                if pose_path.exists():
+                if pose_path.is_file():
                     if pose_path.suffix.lower() not in {".json", ".pose"}:
                         self.warnings.append(f"Unsupported pose extension for '{gloss}': {pose_path}")
                         continue
@@ -746,20 +784,25 @@ class Lexicon:
 
             if kfs:
                 kfs.sort(key=lambda pair: pair[0])
-            self.local_entries[gloss] = LexiconEntry(
+            candidate = LexiconEntry(
                 gloss=gloss,
                 pose_source="lexicon",
-                license=license_str or "CC BY 4.0",
+                license=license_str or "UNKNOWN",
                 source_dataset=dataset,
                 keyframes=kfs,
                 pose_path=resolved_pose_path,
                 notes=str(item.get("notes", "")),
+                commercial_safe=is_approved_commercial_license(license_str, commercial_ok),
             )
+            self._local_candidates.setdefault(gloss, []).append(candidate)
+            self.local_entries[gloss] = candidate
 
     def _ensure_loaded(self, entry: LexiconEntry) -> bool:
         """Lazily load pose keyframes from disk on first access."""
         if entry.keyframes:
             return True
+        if id(entry) in self._failed_candidates:
+            return False
         if not entry.pose_path:
             return False
         pose_path = Path(entry.pose_path)
@@ -779,39 +822,51 @@ class Lexicon:
         if not kfs:
             self.warnings.append(f"Lexicon entry '{entry.gloss}' had no usable pose keyframes.")
             return False
+        if any(not math.isfinite(t) or not 0.0 <= t <= 1.0 for t, _ in kfs):
+            self.warnings.append(f"Invalid keyframe timestamp in '{entry.gloss}'.")
+            return False
+        try:
+            for _, pose in kfs:
+                pose.validate()
+        except (TypeError, ValueError) as exc:
+            self.warnings.append(f"Invalid pose for '{entry.gloss}': {exc}")
+            return False
         kfs.sort(key=lambda pair: pair[0])
         entry.keyframes = kfs
         return True
 
     def resolve_pose_source(self, gloss: str) -> PoseSource:
-        key = gloss.upper()
-        if key in self.local_entries:
-            return "lexicon"
-        if key in self.baseline_entries:
-            return "procedural_baseline"
-        return "fingerspell_placeholder"
+        entry = self.get_entry(gloss)
+        return entry.pose_source if entry is not None else "fingerspell_placeholder"
 
     def get_entry(self, gloss: str) -> LexiconEntry | None:
         key = gloss.upper()
-        if key in self.local_entries:
-            entry = self.local_entries[key]
+        # Prefer the selected capture, then other captures of the same gloss.
+        # Cache failed candidates for this manifest lifetime; reload to retry
+        # after fetching missing Git LFS objects or installing pose-format.
+        for entry in reversed(self._local_candidates.get(key, [])):
             if self._ensure_loaded(entry):
+                self.local_entries[key] = entry
                 return entry
-            return self.baseline_entries.get(key)
+            self._failed_candidates.add(id(entry))
         return self.baseline_entries.get(key)
 
     def sample_pose(self, gloss: str, progress: float = 0.5) -> PoseState:
         entry = self.get_entry(gloss)
         if entry is not None:
             return _sample_keyframes(entry.keyframes, progress)
-        return _sample_keyframes(make_fingerspell_keyframes(gloss), progress)
+        # Unknown words are text-only. Hash-generated handshapes are not
+        # the two-handed ISL alphabet and must not be played as a sign.
+        return NEUTRAL_IDLE_POSE
 
     def list_entries(self) -> list[dict[str, Any]]:
         seen: set[str] = set()
         items: list[dict[str, Any]] = []
         for gloss in sorted(self.local_entries):
-            seen.add(gloss)
-            items.append(self.local_entries[gloss].to_metadata())
+            entry = self.local_entries[gloss]
+            if id(entry) not in self._failed_candidates:
+                seen.add(gloss)
+                items.append(entry.to_metadata())
         for gloss in sorted(self.baseline_entries):
             if gloss in seen:
                 continue
@@ -819,14 +874,15 @@ class Lexicon:
         return items
 
     def summary(self) -> dict[str, Any]:
+        entries = self.list_entries()
         return {
             "manifest_path": str(self.manifest_path) if self.manifest_path else None,
-            "local_count": len(self.local_entries),
+            "local_count": sum(item["pose_source"] == "lexicon" for item in entries),
+            "loaded_local_count": sum(item["pose_source"] == "lexicon" and item["keyframe_count"] > 0 for item in entries),
+            "configured_local_count": len(self.local_entries),
             "procedural_baseline_count": len(self.baseline_entries),
-            "total_entries": len(self.local_entries) + len(
-                [k for k in self.baseline_entries if k not in self.local_entries]
-            ),
+            "total_entries": len(entries),
             "refused_entries": list(self.refused_entries),
             "warnings": list(self.warnings),
-            "entries": self.list_entries(),
+            "entries": entries,
         }

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -219,9 +220,102 @@ def discover_videos(input_dir: Path, max_videos: int | None) -> list[Path]:
     videos = sorted(
         p for p in input_dir.rglob("*") if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
     )
+    root = input_dir.resolve()
+    for video in videos:
+        if not video.resolve().is_relative_to(root):
+            raise ValueError(f"Refused video outside input directory: {video}")
     if max_videos is not None:
         videos = videos[: max(0, max_videos)]
     return videos
+
+
+def sha256_file(path: Path) -> str:
+    """Hash source video bytes using bounded memory."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def read_source_metadata(path: Path | None) -> dict[str, dict[str, Any]]:
+    """Optional operator-reviewed map from source-relative POSIX paths to labels."""
+    if path is None:
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Source metadata must be a JSON object keyed by relative video path.")
+    for key, record in raw.items():
+        if not isinstance(record, dict) or not isinstance(record.get("label"), str) or not record["label"].strip():
+            raise ValueError(f"Source metadata entry {key!r} needs a non-empty label.")
+        if "official_split" in record and record["official_split"] not in (None, "train", "validation", "test"):
+            raise ValueError(f"Invalid official_split for {key!r}.")
+        for field in ("signer_id", "source_clip_id", "consent_version"):
+            if record.get(field) is not None and (not isinstance(record[field], str) or not record[field].strip()):
+                raise ValueError(f"Invalid {field} for {key!r}.")
+    return raw
+
+
+def preflight_imports(videos: list[Path], input_dir: Path, dataset: str, category: str,
+                      metadata: dict[str, dict[str, Any]], existing: list[dict[str, Any]],
+                      *, require_metadata: bool = False) -> list[tuple[Path, dict[str, Any]]]:
+    """Detect conflicting labels/IDs/splits before writing any poses."""
+    by_digest = {item["source_sha256"]: item for item in existing if item.get("source_sha256")}
+    by_id = {item["id"]: item for item in existing if item.get("id")}
+    by_source_id = {item["source_clip_id"]: item for item in existing
+                    if item.get("source_dataset") == dataset and item.get("source_clip_id")}
+    seen_ids: set[str] = set()
+    planned: list[tuple[Path, dict[str, Any]]] = []
+    for video in videos:
+        rel = video.relative_to(input_dir).as_posix()
+        row = metadata.get(rel)
+        if require_metadata and row is None:
+            raise ValueError(f"No source metadata entry for {rel!r}.")
+        if row is not None:
+            label = row["label"].strip()
+            gloss = normalize_gloss(label)
+        else:
+            label, gloss = infer_label_and_gloss(video, input_dir)
+        if gloss == "UNKNOWN_SIGN":
+            raise ValueError(f"No usable gloss for source {rel!r}.")
+        row = row or {}
+        digest = sha256_file(video)
+        clip_slug = slugify(video.stem)
+        entry_id = f"{dataset}:{gloss}:{clip_slug}"
+        entry = {
+            "id": entry_id,
+            "label": label,
+            "gloss": gloss,
+            "category": infer_category(category, gloss, dataset),
+            "source_sha256": digest,
+            "source_dataset": dataset,
+            "source_video_path": rel,
+            "source_clip_id": row.get("source_clip_id"),
+            "label_source": "operator_reviewed_metadata" if rel in metadata else "folder_or_filename_inferred",
+            "signer_id": row.get("signer_id"),
+            "official_split": row.get("official_split"),
+            "consent_version": row.get("consent_version"),
+        }
+
+        source_id = entry["source_clip_id"]
+        indexed = by_source_id.get(source_id) if source_id else None
+        if indexed and (indexed.get("gloss") != gloss or indexed.get("source_sha256") != digest):
+            raise ValueError(f"Conflicting label or bytes for source_clip_id {source_id!r} ({rel}).")
+        if source_id:
+            by_source_id[source_id] = entry
+        previous = by_digest.get(digest)
+        if previous and previous.get("gloss") != gloss:
+            raise ValueError(f"Conflicting glosses for identical source SHA-256: {previous.get('gloss')} vs {gloss} ({rel}).")
+        if previous and previous.get("official_split") and entry["official_split"] and previous["official_split"] != entry["official_split"]:
+            raise ValueError(f"Identical source SHA-256 crosses official splits: {rel}.")
+        if previous and previous.get("id") != entry_id:
+            raise ValueError(f"Duplicate source video {rel!r} matches {previous.get('id')}; resolve duplicate before importing.")
+        prior_id = by_id.get(entry_id)
+        if entry_id in seen_ids:
+            raise ValueError(f"Duplicate inferred entry ID {entry_id!r}; rename or correct metadata before importing.")
+        if prior_id and prior_id.get("source_sha256") not in (None, digest):
+            raise ValueError(f"Entry ID {entry_id!r} already points to different source bytes.")
+        seen_ids.add(entry_id)
+        by_digest[digest] = entry
+        planned.append((video, entry))
+    return planned
 
 
 def load_manifest(manifest_path: Path) -> dict[str, Any]:
@@ -478,7 +572,8 @@ def write_fingerspelling_template(
             "Starter template for the 36 two-handed Indian Sign Language (ISL) fingerspelling "
             "symbols (A-Z, 0-9). Record local consented clips, then run: "
             f"python scripts/import_include_poses.py --input {input_dir.as_posix()} "
-            f"--output {output_dir.as_posix()} --dataset custom-fingerspelling --category fingerspell"
+            f"--output {output_dir.as_posix()} --dataset custom-fingerspelling --category fingerspell "
+            "--source-metadata reviewed-sources.json --consent-ledger consent-ledger.json"
         ),
         "handedness": "two_handed",
         "symbol_count": len(entries),
@@ -560,6 +655,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override detected video FPS when source metadata is missing or incorrect.",
     )
+    parser.add_argument("--source-metadata", type=Path, default=None,
+                        help="Reviewed JSON map of relative video paths to label, source_clip_id, signer_id, official_split and consent_version.")
+    parser.add_argument("--consent-ledger", type=Path, default=None,
+                        help="Existing ConsentLedger JSON, required for custom recordings.")
     parser.add_argument(
         "--overwrite",
         action="store_true",
@@ -633,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         videos = discover_videos(args.input, args.max_videos)
-    except (FileNotFoundError, NotADirectoryError) as exc:
+    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
@@ -647,7 +746,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     manifest_path = args.output / "manifest.json"
-    manifest = load_manifest(manifest_path) if not args.dry_run else {"entries": []}
+    try:
+        manifest = load_manifest(manifest_path)
+        metadata = read_source_metadata(args.source_metadata)
+        is_custom = dataset_key not in ("include", "isl-csltr")
+        planned = preflight_imports(videos, args.input, dataset_key, args.category,
+                                    metadata, manifest.get("entries", []),
+                                    require_metadata=args.source_metadata is not None or is_custom)
+        if is_custom:
+            if not args.consent_ledger:
+                raise ValueError("Custom recordings require an existing consent ledger and source metadata.")
+            pipeline = Path(__file__).resolve().parents[1] / "packages" / "pipeline"
+            sys.path.insert(0, str(pipeline))
+            from isl_caption.qa_governance import ConsentLedger
+            ledger = ConsentLedger.load(args.consent_ledger)
+            for _, record in planned:
+                if not record.get("signer_id") or not record.get("consent_version"):
+                    raise ValueError(f"Custom recording lacks signer_id or consent_version: {record['source_video_path']}")
+                ok, reason, _ = ledger.evaluate_entry(
+                    {**record, "commercial_safe": decision.commercial_safe},
+                    require_commercial=decision.commercial_safe,
+                )
+                if not ok:
+                    raise ValueError(f"Consent check failed for {record['source_video_path']}: {reason}")
+    except (OSError, TypeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if not args.dry_run:
         dataset_meta: dict[str, Any] = {
             "license": decision.display,
@@ -662,13 +787,14 @@ def main(argv: list[str] | None = None) -> int:
     processed = 0
     skipped = 0
 
-    for video_path in videos:
-        label, gloss = infer_label_and_gloss(video_path, args.input)
-        category = infer_category(args.category, gloss, dataset_key)
+    existing_ids = {entry.get("id"): entry for entry in manifest.get("entries", [])}
+    for video_path, provenance in planned:
+        label, gloss = provenance["label"], provenance["gloss"]
+        category = provenance["category"]
         clip_slug = slugify(video_path.stem)
         gloss_slug = slugify(gloss)
         file_stem = f"{gloss_slug}_{clip_slug}" if clip_slug != gloss_slug else gloss_slug
-        entry_id = f"{dataset_key}:{gloss}:{clip_slug}"
+        entry_id = provenance["id"]
 
         pose_path = args.output / "poses" / dataset_key / f"{file_stem}.pose"
         preview_path = args.output / "previews" / dataset_key / f"{file_stem}.preview.json"
@@ -679,13 +805,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(
                 f"[DRY-RUN] {video_path.as_posix()} -> id={entry_id} gloss={gloss} "
-                f"category={category} pose={rel_pose}"
+                f"category={category} pose={rel_pose} source_sha256={provenance['source_sha256']} "
+                f"label_source={provenance['label_source']}"
             )
             processed += 1
             continue
 
+        if not all(target.resolve().is_relative_to(args.output.resolve()) for target in (pose_path, preview_path)):
+            print(f"ERROR: Refused output path outside lexicon directory: {rel_pose}", file=sys.stderr)
+            return 2
         if pose_path.exists() and preview_path.exists() and not args.overwrite:
-            print(f"[SKIP] Exists (use --overwrite to re-extract): {rel_pose}")
+            existing = existing_ids.get(entry_id, {})
+            if existing.get("source_sha256") != provenance["source_sha256"]:
+                print(f"ERROR: Existing entry lacks matching source provenance: {entry_id}. Use --overwrite after checking the source.", file=sys.stderr)
+                return 2
+            print(f"[SKIP] Matching source bytes already imported: {rel_pose}")
             skipped += 1
             continue
 
@@ -704,6 +838,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         entry: dict[str, Any] = {
+            **provenance,
             "id": entry_id,
             "gloss": gloss,
             "label": label,
@@ -723,6 +858,8 @@ def main(argv: list[str] | None = None) -> int:
             "attribution": attribution,
             "handedness": "two_handed" if category == "fingerspell" else "unspecified",
         }
+        if is_custom:
+            entry["signer_consent_verified"] = True
         if category == "fingerspell" and len(gloss) == 1 and gloss.isalnum():
             entry["symbol"] = gloss
         if decision.override_used:

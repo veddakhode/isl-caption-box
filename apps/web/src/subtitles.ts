@@ -314,7 +314,8 @@ export function buildGlossTokensOffline(
 
   for (const word of rawTokens) {
     const mapped = INDIC_WORD_GLOSS_MAP[word] ?? null;
-    const upper = (mapped ?? word).toUpperCase().replace(/[^A-Z0-9-']/g, '');
+    const candidate = mapped ?? word;
+    const upper = /^[A-Za-z0-9'-]+$/.test(candidate) ? candidate.toUpperCase() : '';
     if (!upper) {
       // Unmapped non-Latin word: keep readable token as fallback gloss.
       coreBucket.push({ gloss: word.toUpperCase(), src: word });
@@ -339,7 +340,7 @@ export function buildGlossTokensOffline(
 
   coreBucket.forEach((item, idx) => {
     const isTopic = timeBucket.length === 0 && idx === 0 && coreBucket.length >= 3 && !isQuestion;
-    const isProperLike = !KNOWN_SIGNS.has(item.gloss) && /^[A-Z0-9]{2,12}$/.test(item.gloss) && item.gloss === item.src;
+    const isProperLike = !KNOWN_SIGNS.has(item.gloss);
     ordered.push({
       ...item,
       type: isTopic ? 'topic' : isProperLike ? 'fingerspell' : 'sign',
@@ -365,7 +366,7 @@ export function buildGlossTokensOffline(
   else if (isYn) nmmMarkers.push('yn_question');
   if (nmmMarkers.length === 0) nmmMarkers.push('neutral');
 
-  const cueDuration = Math.max(0.6, endSec - startSec);
+  const cueDuration = Math.max(0, endSec - startSec);
   const weightSum = ordered.reduce((acc, o) => acc + (o.type === 'fingerspell' ? 1.35 : 1), 0);
   let cursor = startSec;
 
@@ -388,7 +389,7 @@ export function buildGlossTokensOffline(
       source_word: item.src,
       start_sec: tStart,
       end_sec: tEnd,
-      pose_source: item.type === 'fingerspell' ? 'fingerspell_placeholder' : 'procedural_baseline',
+      pose_source: !KNOWN_SIGNS.has(item.gloss) ? 'fingerspell_placeholder' : 'procedural_baseline',
       nmm,
     };
   });
@@ -474,6 +475,9 @@ const NAMED_HANDSHAPES: Record<string, { curls: FingerCurls; spread: number; two
 };
 
 function targetForToken(token: GlossToken, phase01: number): ProceduralTarget {
+  // An unknown sign is not an ISL fingerspelling sequence. Keep the avatar
+  // neutral and retain the word in the text overlay.
+  if (token.pose_source === 'fingerspell_placeholder') return NEUTRAL_TARGET;
   const h = hashString(token.gloss);
   const pick = (shift: number) => ((h >> shift) & 0xff) / 255;
   const preset = NAMED_HANDSHAPES[token.gloss];
@@ -849,10 +853,10 @@ export function generatePoseFramesForCues(cues: Cue[], durationSec: number, fps 
     const t = round3(Math.min(durationSec, i / fps));
     const cue = cues.find((c) => t >= c.start_sec && t <= c.end_sec) ?? null;
 
-    if (!cue) {
+    if (!cue || cue.gloss_tokens.length === 0) {
       frames.push({
         t,
-        cue_id: null,
+        cue_id: cue?.id ?? null,
         active_gloss: null,
         active_token_type: null,
         pose: targetToPoseData(NEUTRAL_TARGET, t),
@@ -892,14 +896,14 @@ export function buildCaptionPlanOffline(rawInput: string, fps = 30): CaptionPlan
   const detected = detectLanguageOffline(fullText);
 
   const cues: Cue[] = rawCues.map((rc, idx) => {
-    const { tokens, nmmMarkers, englishPreview } = buildGlossTokensOffline(rc.text, rc.start_sec, rc.end_sec);
+    const { tokens, nmmMarkers } = buildGlossTokensOffline(rc.text, rc.start_sec, rc.end_sec);
     return {
       id: `cue_${idx + 1}`,
       index: idx + 1,
       start_sec: round3(rc.start_sec),
       end_sec: round3(rc.end_sec),
       source_text: rc.text,
-      english_text: detected.code === 'eng_Latn' ? rc.text : englishPreview,
+      english_text: detected.code === 'eng_Latn' ? rc.text : '',
       gloss_tokens: tokens,
       nmm_markers: nmmMarkers,
     };
@@ -911,7 +915,7 @@ export function buildCaptionPlanOffline(rawInput: string, fps = 30): CaptionPlan
     detected.code === 'eng_Latn' ? 'identity_en' : 'heuristic_fallback';
 
   const warnings: string[] = [
-    'Baseline Preview: poses use procedural baseline keyframes until a CC BY 4.0 .pose lexicon (e.g. INCLUDE) or studio capture is imported into data/lexicon/.',
+    'Baseline Preview only: offline poses are not verified ISL. Enable the Pipeline API for loaded sign captures. Missing signs remain text-only.',
   ];
   if (detected.code !== 'eng_Latn') {
     warnings.unshift(
@@ -940,7 +944,9 @@ export function captionPlanToSrt(plan: CaptionPlan): string {
     .map((cue, idx) => {
       const glossLine = cue.gloss_tokens.map((g) => g.gloss).join(' ');
       const nmmLine = cue.nmm_markers.filter((m) => m !== 'neutral').map((m) => m.toUpperCase()).join(', ');
-      const meta = nmmLine ? `[ISL: ${glossLine} | ${nmmLine}]` : `[ISL: ${glossLine}]`;
+      const unavailable = cue.gloss_tokens.length === 0 || cue.gloss_tokens.some((g) => g.pose_source === 'fingerspell_placeholder');
+    const label = unavailable ? 'ISL PREVIEW (SIGNING INCOMPLETE)' : 'ISL PREVIEW (UNVALIDATED)';
+    const meta = nmmLine ? `[${label}: ${glossLine} | ${nmmLine}]` : `[${label}: ${glossLine}]`;
       return `${idx + 1}\n${formatSrtTime(cue.start_sec)} --> ${formatSrtTime(cue.end_sec)}\n${cue.source_text}\n${meta}`;
     })
     .join('\n\n')

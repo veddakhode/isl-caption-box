@@ -137,7 +137,8 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
     assert tr_en["version"] == "1.0.0"
     assert tr_en["translation_backend"] == "identity_en"
     assert "frames" not in tr_en
-    assert tr_en["warnings"] == []
+    assert all("heuristic_fallback" not in warning for warning in tr_en["warnings"])
+    assert any("procedural_baseline" in warning for warning in tr_en["warnings"])
     assert len(tr_en["cues"]) == 2
 
     # /api/stream-chunk handles reset-only, Devanagari danda flush, and manual flush.

@@ -13,11 +13,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import re
+import math
 import threading
 import time
 from typing import Any, Literal
 
-from .gloss import LexiconLookup, gloss_cue
+from .gloss import LexiconLookup, gloss_for_translation, pose_preview_warnings
 from .schema import GlossToken, NMMTag, _r
 from .subtitles import _ABBREVIATIONS, _WORD_TOKEN_RE
 from .translate import translate_texts
@@ -201,9 +202,11 @@ class StreamingClauseBuffer:
 
     def _resolve_timestamp(self, timestamp: float | None) -> float:
         if timestamp is not None:
-            ts = max(0.0, float(timestamp))
+            ts = float(timestamp)
+            if not math.isfinite(ts) or ts < 0:
+                raise ValueError("timestamp must be finite and non-negative")
             self._last_ts = max(self._last_ts, ts)
-            return ts
+            return self._last_ts
         now = round(max(0.0, time.monotonic() - self._origin_mono), 4)
         self._last_ts = max(self._last_ts, now)
         return self._last_ts
@@ -265,8 +268,10 @@ class StreamingClauseBuffer:
             prefer_neural=self.prefer_neural,
         )
         eng_text = tr.translations[0] if tr.translations else text
-        gloss_res = gloss_cue(
+        available = bool(tr.translations) and tr.can_gloss(0)
+        gloss_res = gloss_for_translation(
             eng_text,
+            available=available,
             start_sec=start_sec,
             end_sec=end_sec,
             lexicon=self.lexicon,
@@ -282,14 +287,15 @@ class StreamingClauseBuffer:
             start_sec=start_sec,
             end_sec=end_sec,
             source_text=text,
-            english_text=eng_text,
+            english_text=eng_text if available else "",
             source_language=tr.source_language,
             source_language_label=tr.source_language_label,
             translation_backend=tr.translation_backend,
             gloss_tokens=gloss_res.tokens,
             nmm_markers=gloss_res.nmm_markers,
             flush_reason=reason,
-            warnings=list(tr.warnings),
+            warnings=list(dict.fromkeys([*tr.warnings, *getattr(self.lexicon, "warnings", []),
+                                         *pose_preview_warnings(gloss_res.tokens)])),
         )
 
     def push(self, text: str, *, timestamp: float | None = None) -> StreamUpdate:

@@ -143,6 +143,8 @@ Exits non-zero whenever a commercial manifest contains unconsented, revoked, exp
 ---
 
 ## Documentation Index
+
+- [Reliability and honest preview boundaries](docs/RELIABILITY.md) — text-only fallbacks, licensing, source provenance, evaluation and reproducible checks.
 - [docs/DESIGN.md](docs/DESIGN.md) — System design & shared `CaptionPlan` v1.0.0 schema
 - [docs/LICENSES_AND_DATA.md](docs/LICENSES_AND_DATA.md) — Permissive license policy & dataset audit
 - [docs/UPGRADE_ROADMAP.md](docs/UPGRADE_ROADMAP.md) — L1 → L5 technical progression matrix

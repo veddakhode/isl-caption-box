@@ -551,6 +551,13 @@ export function LiveStreamPanel({
                   <p style={styles.clauseEnglish}>{clause.english_text}</p>
                 )}
 
+                {clause.warnings.length > 0 && (
+                  <div className="warning-list" role="status">
+                    {clause.warnings.map((warning, idx) => (
+                      <p className="warning-item" key={idx}>{warning}</p>
+                    ))}
+                  </div>
+                )}
                 <div className="cue-tokens">
                   {clause.gloss_tokens.map((tok, idx) => (
                     <span
