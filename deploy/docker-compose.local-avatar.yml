@@ -1,0 +1,10 @@
+# Opt-in only, after operator confirms asset rights.
+services:
+  web:
+    volumes:
+      - type: bind
+        source: ${ISL_LOCAL_AVATAR_FILE:?Set the absolute path to a rights-reviewed local VRM}
+        target: /usr/share/nginx/html/local-avatar/avatar.vrm
+        read_only: true
+        bind:
+          create_host_path: false

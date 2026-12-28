@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { LOCAL_AVATAR_URL, MAX_AVATAR_BYTES, validateLocalAvatar } from './avatarPolicy.ts';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from '@pixiv/three-vrm';
 import { createVRMHumanoidAdapter, type HumanoidRigAdapter } from './retarget.ts';
@@ -860,7 +861,12 @@ function createShirtClarityController(vrm: VRM): {
  * Automatically normalizes legacy VRM 0.x orientation via VRMUtils.rotateVRM0(vrm).
  */
 async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string): Promise<LoadedVRMAvatar> {
-  const loader = new GLTFLoader();
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((url) => {
+    if (url.startsWith('blob:') || url.startsWith('data:')) return url;
+    throw new Error('External avatar resource URLs are not allowed.');
+  });
+  const loader = new GLTFLoader(manager);
   loader.register((parser) => new VRMLoaderPlugin(parser));
 
   const gltf = await loader.loadAsync(sourceUrl);
@@ -945,6 +951,7 @@ async function loadVRMAvatarFromSource(sourceUrl: string, displayName: string): 
  * Automatically normalizes legacy VRM 0.x orientation via VRMUtils.rotateVRM0(vrm).
  */
 export async function loadVRMAvatarFromFile(file: File): Promise<LoadedVRMAvatar> {
+  await validateLocalAvatar(file);
   const objectUrl = URL.createObjectURL(file);
   try {
     return await loadVRMAvatarFromSource(objectUrl, file.name);
@@ -958,20 +965,24 @@ export async function loadVRMAvatarFromFile(file: File): Promise<LoadedVRMAvatar
  * Rejects HTML SPA fallback responses cleanly before invoking GLTFLoader.
  */
 export async function loadVRMAvatarFromUrl(url: string): Promise<LoadedVRMAvatar> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Could not load VRM avatar (${response.status} ${response.statusText}).`);
-  }
-  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-  if (contentType.includes('text/html')) {
-    throw new Error(`No VRM avatar found at ${url}.`);
-  }
-
-  const blob = await response.blob();
-  if (blob.size < 12) {
-    throw new Error(`VRM asset at ${url} is empty or invalid.`);
-  }
-
+  if (url !== LOCAL_AVATAR_URL) throw new Error('Only the explicit local avatar mount is allowed.');
+  const response = await fetch(url, { redirect: 'error', cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(20_000) });
+  if (!response.ok) throw new Error(`Local VRM mount is unavailable (${response.status}).`);
+  if ((response.headers.get('content-type') ?? '').toLowerCase().includes('text/html')) throw new Error('No local VRM is mounted.');
+  if (Number(response.headers.get('content-length')) > MAX_AVATAR_BYTES) throw new Error('VRM exceeds 100 MiB.');
+  const reader=response.body?.getReader();
+  if (!reader) throw new Error('Local avatar response has no body.');
+  const chunks: BlobPart[]=[];
+  let bytes=0;
+  try {
+    while (true) {
+      const {value,done}=await reader.read(); if (done) break;
+      bytes+=value.byteLength; if(bytes>MAX_AVATAR_BYTES) throw new Error('VRM exceeds 100 MiB.');
+      chunks.push(new Uint8Array(value));
+    }
+  } finally { await reader.cancel().catch(()=>{}); }
+  const blob=new Blob(chunks,{type:'model/gltf-binary'});
+  await validateLocalAvatar(blob);
   const objectUrl = URL.createObjectURL(blob);
   try {
     return await loadVRMAvatarFromSource(objectUrl, extractDisplayNameFromUrl(url));

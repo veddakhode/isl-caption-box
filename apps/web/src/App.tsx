@@ -23,7 +23,8 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
-import { isExportModeUrl, registerExportHook, setExportHookReady } from './exportHook.ts';
+import { isExportModeUrl, registerExportHook } from './exportHook.ts';
+import { LOCAL_AVATAR_URL, localAvatarSelected } from './avatarPolicy.ts';
 import { LiveStreamPanel } from './LiveStreamPanel.tsx';
 import { SAMPLE_PLANS } from './samplePlans.ts';
 import {
@@ -69,7 +70,6 @@ Tomorrow, where does the morning train leave?
 Do you need help right now?
 Please do not wait outside the station.`;
 
-const DEFAULT_AVATAR_URL = '/avatars/default.vrm';
 const MAX_EMBEDDED_CAPTION_LEN = 2000;
 const SOURCE_LANG_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 
@@ -231,6 +231,8 @@ export function App() {
   const [videoName, setVideoName] = useState<string | null>(null);
 
   const [vrmFile, setVrmFile] = useState<File | null>(null);
+  const [useLocalMount, setUseLocalMount] = useState(() => localAvatarSelected(window.location.search));
+  const selectedAvatarUrl = useLocalMount ? LOCAL_AVATAR_URL : null;
   const [isDraggingVrm, setIsDraggingVrm] = useState<boolean>(false);
   const [avatarStatus, setAvatarStatus] = useState<{
     mode: 'builtin' | 'vrm';
@@ -306,14 +308,8 @@ export function App() {
           exportMode,
         },
     });
-    setExportHookReady(isRigReady);
     return unregister;
-  }, [plan, isRigReady, avatarStatus.name, exportMode]);
-
-  // Keep export ready flag synced cleanly.
-  useEffect(() => {
-    setExportHookReady(isRigReady);
-  }, [isRigReady]);
+  }, [plan, avatarStatus.name, exportMode]);
 
   // Receive live caption updates from the Chrome extension's 3D iframe drawer or same-origin host.
   useEffect(() => {
@@ -602,6 +598,7 @@ export function App() {
   const handleVrmUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUseLocalMount(false);
     setVrmFile(file);
     e.target.value = '';
   }, []);
@@ -620,6 +617,7 @@ export function App() {
     setIsDraggingVrm(false);
     const file = Array.from(e.dataTransfer.files).find((f) => f.name.toLowerCase().endsWith('.vrm'));
     if (file) {
+      setUseLocalMount(false);
       setVrmFile(file);
       setPlannerNotice(`Loaded avatar ${file.name}.`);
     } else {
@@ -681,7 +679,7 @@ export function App() {
           showNmm={showNmm}
           showMotionTrails={showMotionTrails}
           handClarityMode={handClarityMode}
-          defaultAvatarUrl={DEFAULT_AVATAR_URL}
+          defaultAvatarUrl={selectedAvatarUrl}
           onTimeUpdate={setCurrentTime}
           onEnded={() => {
             setIsPlaying(false);
@@ -696,15 +694,10 @@ export function App() {
 
   const activeCueId =
     plan.cues.find((c) => currentTime >= c.start_sec && currentTime <= c.end_sec)?.id ?? null;
-  const isBundledDefaultAvatar =
-    avatarStatus.mode === 'vrm' && avatarStatus.name.toLowerCase().includes('default.vrm');
   const avatarVersionLabel = avatarStatus.vrmVersion ?? '1.0';
-  const avatarTooltip =
-    avatarStatus.mode === 'vrm'
-      ? isBundledDefaultAvatar
-        ? `${avatarStatus.name} · VRM ${avatarVersionLabel} (bundled open avatar — verify model license before commercial redistribution)`
-        : `${avatarStatus.name} · VRM ${avatarVersionLabel} (loaded locally — verify model license before redistribution)`
-      : 'Offline built-in articulated fallback signer (no VRM loaded)';
+  const avatarTooltip = avatarStatus.mode === 'vrm'
+    ? `${avatarStatus.name} · VRM ${avatarVersionLabel} (local preview only — operator verifies rights)`
+    : 'Built-in articulated preview signer — not native-validated';
 
   const progressPct = plan.duration_sec > 0 ? Math.min(100, Math.max(0, (currentTime / plan.duration_sec) * 100)) : 0;
 
@@ -749,7 +742,7 @@ export function App() {
             <div className="stage-hud-top" aria-hidden="true">
               <span className="stage-hud-pill">
                 <span className="status-dot status-dot--live" />
-                {isPlaying ? 'PLAYING' : isRigReady ? 'READY' : 'LOADING RIG'}
+                {avatarStatus.error ? 'AVATAR FALLBACK' : isPlaying ? 'PLAYING' : isRigReady ? 'READY' : 'LOADING RIG'}
               </span>
               <span className="stage-hud-pill stage-hud-pill--mono">
                 {plan.fps} fps · {formatClock(plan.duration_sec)} · {plan.cues.length} cues
@@ -803,7 +796,7 @@ export function App() {
                   showNmm={showNmm}
                   showMotionTrails={showMotionTrails}
                   handClarityMode={handClarityMode}
-                  defaultAvatarUrl={DEFAULT_AVATAR_URL}
+                  defaultAvatarUrl={selectedAvatarUrl}
                   onTimeUpdate={setCurrentTime}
                   onEnded={() => setIsPlaying(false)}
                   onAvatarInfoChange={setAvatarStatus}
@@ -828,7 +821,7 @@ export function App() {
                   showNmm={showNmm}
                   showMotionTrails={showMotionTrails}
                   handClarityMode={handClarityMode}
-                  defaultAvatarUrl={DEFAULT_AVATAR_URL}
+                  defaultAvatarUrl={selectedAvatarUrl}
                   onTimeUpdate={setCurrentTime}
                   onEnded={() => setIsPlaying(false)}
                   onAvatarInfoChange={setAvatarStatus}
@@ -956,7 +949,7 @@ export function App() {
                 </span>
                 {avatarStatus.mode === 'vrm' && (
                   <span className="avatar-chip-license">
-                    {isBundledDefaultAvatar ? `VRM ${avatarVersionLabel}` : 'Local'}
+                    Local
                   </span>
                 )}
               </button>
@@ -1242,8 +1235,8 @@ export function App() {
                     </strong>
                     <span>
                       {avatarStatus.mode === 'vrm'
-                        ? `VRM ${avatarVersionLabel} · ${isBundledDefaultAvatar ? 'Bundled open avatar (verify license*)' : 'Local file'}`
-                        : 'Offline articulated rig active'}
+                        ? `VRM ${avatarVersionLabel} · Local preview`
+                        : 'Built-in articulated preview (not native-validated)'}
                     </span>
                   </div>
                 </div>
@@ -1253,17 +1246,20 @@ export function App() {
                   <span className="dropzone-title">
                     {vrmFile ? vrmFile.name : 'Drop a .vrm avatar or click to browse'}
                   </span>
-                  <span className="dropzone-sub">Processed 100% locally in WebGL · ARKit 52 supported</span>
+                  <span className="dropzone-sub">Processed locally in WebGL · embedded resources only</span>
                   <input type="file" accept=".vrm" onChange={handleVrmUpload} hidden />
                 </label>
 
-                {vrmFile && (
+                <button type="button" className="btn btn--ghost" onClick={() => { setVrmFile(null); setUseLocalMount(true); }}>
+                  Use locally mounted, rights-reviewed VRM
+                </button>
+                {(vrmFile || useLocalMount) && (
                   <button
                     type="button"
                     className="btn btn--ghost"
-                    onClick={() => setVrmFile(null)}
+                    onClick={() => { setVrmFile(null); setUseLocalMount(false); }}
                   >
-                    Revert to Default Avatar
+                    Revert to Built-in Preview
                   </button>
                 )}
 

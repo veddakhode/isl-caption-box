@@ -48,7 +48,21 @@ Downloaded model weights are cached in the persistent `hf-cache` Docker volume. 
 
 - If `manifest.json` is absent, the API cleanly logs a warning and uses the built-in procedural baseline.
 - Drop reviewed CC BY 4.0 captures and `manifest.json` into `data/lexicon/` and restart `pipeline`. For explicit consented/custom records, provide the operator's real consent ledger using a private read-only mount plus `ISL_CONSENT_LEDGER`; strict mode also blocks legacy captures without a known signer/version. Do not bake private consent records into an image or commit them.
-- The Docker image does not yet bundle the default VRM avatar (embedded license metadata requires resolution). The built-in signer can preview motion. Real VRM, native validation and production rights remain separate release gates.
+- Both the web image and Vite builds have an explicit release-safe public directory, excluding the historical disputed VRM. Built-in articulated preview is the default (not native-validated). The original repository asset remains untouched.
+
+## Explicit local avatar (optional)
+
+Only after independently confirming the model's rights (including commercial/export rights if applicable), provide your own self-contained GLB VRM, maximum 100 MiB and 8 MiB JSON chunk. Use a file-picker in the studio for local preview, or the optional read-only single-file mount:
+
+```bash
+ISL_LOCAL_AVATAR_FILE=/absolute/path/to/reviewed.vrm docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.local-avatar.yml up --build
+```
+
+Open `http://localhost:8080/?avatar=local` (or use Avatar tab → Use locally mounted, rights-reviewed VRM). For export mode explicitly add `?export=1&avatar=local`. No arbitrary URLs or external buffers/textures are loaded. The mount is not part of the image and is not broadly CORS-enabled. This opt-in does not verify legal rights. A failed selection displays a labeled built-in fallback but prevents successful export until the operator returns to built-in or loads a valid selected model. Capture waits for an actual rendered selected rig and rejects lost WebGL context or load failure. No public deployment or validated signing accuracy is implied.
+
+## Staging verification
+
+For the known-capture smoke, first hydrate just the existing test pose with `git lfs pull --include="data/lexicon/poses/include/second_mvi_5056.pose" --exclude=""` (not the historical VRM). After the baseline stack is up, run `python -m pip install websockets` then `python tests/smoke_deployment.py --require-nginx`. For actual browser capture smoke, from `apps/web` run `npm ci`, `npm install --no-save --package-lock=false playwright`, `npx playwright install chromium`, then `node tests/test_capture_readiness.mjs`. GitHub CI repeats a clean Docker staging and capture check. The fixtures use only local, synthetic captions; no disputed VRM is loaded.
 
 ## RAM & Disk Guide
 

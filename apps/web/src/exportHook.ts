@@ -14,7 +14,7 @@ export interface ExportHookBindings {
  */
 export function registerExportHook(bindings: ExportHookBindings): () => void {
   const api: ISLExportAPI = {
-    ready: false,
+    get ready() { return bindings.getState().ready; },
     getDuration: () => bindings.getDuration(),
     getFps: () => bindings.getFps(),
     setTime: (t: number) => {
@@ -34,12 +34,6 @@ export function registerExportHook(bindings: ExportHookBindings): () => void {
       delete window.__ISL_EXPORT_API__;
     }
   };
-}
-
-export function setExportHookReady(ready: boolean): void {
-  if (window.__ISL_EXPORT_API__) {
-    window.__ISL_EXPORT_API__.ready = ready;
-  }
 }
 
 export function isExportModeUrl(): boolean {

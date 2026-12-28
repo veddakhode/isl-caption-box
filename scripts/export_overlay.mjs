@@ -273,7 +273,7 @@ async function main() {
   let browser = null;
   try {
     console.log(`Launching headless Chromium (${width}x${height}) -> ${values.url}`);
-    browser = await pw.mod.chromium.launch({ headless: true });
+    browser = await pw.mod.chromium.launch({ headless: true, executablePath: process.env.ISL_CHROMIUM_PATH || undefined, args: process.env.ISL_CHROMIUM_PATH ? ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : undefined });
     const context = await browser.newContext({
       viewport: { width, height },
       deviceScaleFactor: 1,
@@ -283,7 +283,7 @@ async function main() {
     await page.goto(values.url, { waitUntil: 'load', timeout: 30_000 });
     await page.waitForFunction(
       () => Boolean(window.__ISL_EXPORT_API__ && typeof window.__ISL_EXPORT_API__.setTime === 'function'),
-      { timeout: 30_000 },
+      undefined, { timeout: 30_000 },
     );
 
     if (planData !== null) {
@@ -296,15 +296,16 @@ async function main() {
       }, planData);
     }
 
-    await page.evaluate(async () => {
+    await page.waitForFunction(() => {
       const api = window.__ISL_EXPORT_API__;
-      if (typeof api.ready === 'function') {
-        await api.ready();
-      } else if (api.ready && typeof api.ready.then === 'function') {
-        await api.ready;
-      }
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    });
+      const state = api?.getState?.();
+      return Boolean(state && (state.avatarError || state.renderError || (api.ready === true && state.ready)));
+    }, undefined, { timeout: 45_000 });
+    const initialState = await page.evaluate(() => window.__ISL_EXPORT_API__.getState());
+    if (!initialState.ready || initialState.avatarError || initialState.renderError) {
+      throw new Error(`Cannot capture selected avatar: ${initialState.avatarError || initialState.renderError || 'not ready'}`);
+    }
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
     const detectedDuration = await page.evaluate(() => {
       const api = window.__ISL_EXPORT_API__;
@@ -330,8 +331,11 @@ async function main() {
     for (let frame = 0; frame < totalFrames; frame += 1) {
       const t = frame / fps;
       await page.evaluate(async (timeSec) => {
-        await window.__ISL_EXPORT_API__.setTime(timeSec);
+        const api = window.__ISL_EXPORT_API__;
+        await api.setTime(timeSec);
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const state = api.getState();
+        if (!api.ready || !state.ready || state.avatarError || state.renderError) throw new Error('Capture stopped: selected avatar is no longer ready.');
       }, t);
 
       const framePath = path.join(framesDir, `frame_${String(frame).padStart(5, '0')}.png`);

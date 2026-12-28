@@ -1,0 +1,1 @@
+{"default":"builtin","default_description":"Built-in articulated preview signer; not linguistically validated.","optional_local_mount":"/local-avatar/avatar.vrm","selection":"Explicit only, after operator verifies asset rights; no bundled VRM.","capture":"Wait for selected rendered avatar; failed selection isn't successful export."}

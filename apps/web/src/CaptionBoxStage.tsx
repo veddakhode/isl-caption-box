@@ -56,7 +56,7 @@ export interface CaptionBoxStageProps {
   showNmm: boolean;
   showMotionTrails?: boolean;
   handClarityMode?: boolean;
-  defaultAvatarUrl?: string;
+  defaultAvatarUrl?: string | null;
   onTimeUpdate: (timeSec: number) => void;
   onEnded: () => void;
   onAvatarInfoChange?: (info: { mode: 'builtin' | 'vrm'; name: string; vrmVersion?: string; error?: string | null }) => void;
@@ -219,7 +219,6 @@ interface MotionTrail {
   mesh: THREE.Mesh;
 }
 
-const DEFAULT_AVATAR_URL = '/avatars/default.vrm';
 const MAX_SAFE_NDC = 0.88;
 const TARGET_GUARD_NDC = 0.865;
 const CAMERA_Y_OFFSET = 0.02;
@@ -551,7 +550,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       showNmm,
       showMotionTrails = true,
       handClarityMode = true,
-      defaultAvatarUrl = DEFAULT_AVATAR_URL,
+      defaultAvatarUrl = null,
       onTimeUpdate,
       onEnded,
       onAvatarInfoChange,
@@ -568,6 +567,8 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     const trailsRef = useRef<MotionTrail[]>([]);
     const rigRef = useRef<HumanoidRigAdapter | null>(null);
     const rigReadyRef = useRef<boolean>(false);
+    const avatarErrorRef = useRef<string | null>(null);
+    const selectionSettledRef = useRef<boolean>(false);
     const planRef = useRef<CaptionPlan>(plan);
     const isPlayingRef = useRef<boolean>(isPlaying);
     const rateRef = useRef<number>(playbackRate);
@@ -802,10 +803,20 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
           updateTrails(rig, camera, timeSec, snap);
         }
 
-        if (renderer && scene && camera) {
-          renderer.render(scene, camera);
+        let rendered = false;
+        if (renderer && scene && camera && rig) {
+          try {
+            if (renderer.getContext().isContextLost()) throw new Error('WebGL context lost.');
+            renderer.render(scene, camera);
+            rendered = true;
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'WebGL render failed.';
+            webglErrorRef.current = message; setWebglError(message);
+            rigReadyRef.current = false; onReadyChangeRef.current?.(false);
+          }
         }
         syncOverlay(activePlan, timeSec, forceOverlay, flushOverlay);
+        return rendered;
       },
       [
         computeRequiredGuardDistance,
@@ -823,7 +834,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       const snap = resolveCueSnapshot(p, t);
       const rig = rigRef.current;
       return {
-        ready: rigReadyRef.current && !webglErrorRef.current,
+        ready: rigReadyRef.current && !webglErrorRef.current && !avatarErrorRef.current,
         timeSec: t,
         durationSec: p.duration_sec,
         fps: p.fps,
@@ -831,6 +842,8 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         activeGloss: snap.token?.gloss ?? null,
         avatarMode: rig?.mode ?? 'builtin',
         avatarName: rig?.name ?? 'Studio Preview Signer (Built-in)',
+        avatarError: avatarErrorRef.current,
+        renderError: webglErrorRef.current,
         sourceLanguage: p.source_language,
         planVersion: p.version,
         translationBackend: p.translation_backend,
@@ -857,6 +870,8 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       const canvas = canvasRef.current;
       if (!container || !canvas) return;
 
+      rigReadyRef.current = false; selectionSettledRef.current = false; avatarErrorRef.current = null;
+      onReadyChangeRef.current?.(false);
       let renderer: THREE.WebGLRenderer;
       try {
         renderer = new THREE.WebGLRenderer({
@@ -874,6 +889,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
         return;
       }
 
+      webglErrorRef.current = null; setWebglError(null);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       renderer.setClearColor(0x000000, 0);
       renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -937,7 +953,7 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       scene.add(builtIn.root);
       rigRef.current = builtIn;
       envelopeRef.current = computeSigningEnvelopeFromRig(builtIn, exportModeRef.current);
-      rigReadyRef.current = true;
+      // Provisional built-in rig is visible, but cannot authorize capture.
       onAvatarInfoChangeRef.current?.({ mode: 'builtin', name: builtIn.name, error: null });
 
       rendererRef.current = renderer;
@@ -956,11 +972,23 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       const ro = new ResizeObserver(updateSize);
       ro.observe(container);
 
-      onReadyChangeRef.current?.(true);
-
+      const contextLost = (event: Event) => {
+        event.preventDefault(); webglErrorRef.current = 'WebGL context lost.';
+        setWebglError(webglErrorRef.current); rigReadyRef.current = false; onReadyChangeRef.current?.(false);
+      };
+      const contextRestored = () => {
+        webglErrorRef.current = null; setWebglError(null);
+        const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, false);
+        rigReadyRef.current = rendered && selectionSettledRef.current && !avatarErrorRef.current;
+        onReadyChangeRef.current?.(rigReadyRef.current);
+      };
+      canvas.addEventListener('webglcontextlost', contextLost);
+      canvas.addEventListener('webglcontextrestored', contextRestored);
       return () => {
         ro.disconnect();
-        rigReadyRef.current = false;
+        canvas.removeEventListener('webglcontextlost', contextLost);
+        canvas.removeEventListener('webglcontextrestored', contextRestored);
+        rigReadyRef.current = false; selectionSettledRef.current = false; onReadyChangeRef.current?.(false);
         for (const trail of trailsRef.current) {
           scene.remove(trail.mesh);
           trail.geometry.dispose();
@@ -1020,81 +1048,34 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
       if (!scene || !camera) return;
 
       let cancelled = false;
-
-      const swapToRig = (
-        nextRig: HumanoidRigAdapter,
-        info: { mode: 'builtin' | 'vrm'; name: string; vrmVersion?: string; error: string | null },
-      ) => {
-        if (rigRef.current) {
-          scene.remove(rigRef.current.root);
-          rigRef.current.dispose();
+      selectionSettledRef.current = false; rigReadyRef.current = false; avatarErrorRef.current = null;
+      onReadyChangeRef.current?.(false);
+      const commitRenderedRig = (nextRig: HumanoidRigAdapter, info: { mode: 'builtin' | 'vrm'; name: string; vrmVersion?: string; error: string | null }) => {
+        if (cancelled) { nextRig.dispose(); return; }
+        if (rigRef.current !== nextRig) {
+          if (rigRef.current) { scene.remove(rigRef.current.root); rigRef.current.dispose(); }
+          clearAllTrails(); nextRig.setHandClarity?.(handClarityModeRef.current);
+          scene.add(nextRig.root); rigRef.current = nextRig; refreshRigEnvelope(nextRig, camera, true);
         }
-        clearAllTrails();
-        nextRig.setHandClarity?.(handClarityModeRef.current);
-        scene.add(nextRig.root);
-        rigRef.current = nextRig;
-        refreshRigEnvelope(nextRig, camera, true);
-        rigReadyRef.current = true;
-        onAvatarInfoChangeRef.current?.(info);
-        onReadyChangeRef.current?.(true);
-        renderSceneAtTime(currentTimeRef.current, 1 / 30, true, false);
+        avatarErrorRef.current = info.error;
+        const rendered = renderSceneAtTime(currentTimeRef.current, 1 / 30, true, true);
+        selectionSettledRef.current = true;
+        rigReadyRef.current = rendered && !info.error && !webglErrorRef.current;
+        onAvatarInfoChangeRef.current?.(info); onReadyChangeRef.current?.(rigReadyRef.current);
       };
-
       const applyBuiltInFallback = (errorMessage: string | null) => {
-        if (rigRef.current?.mode === 'builtin' && !errorMessage) return;
-        const builtIn = createBuiltInSigner();
-        swapToRig(builtIn, {
-          mode: 'builtin',
-          name: builtIn.name,
-          error: errorMessage,
-        });
+        const builtIn = rigRef.current?.mode === 'builtin' ? rigRef.current : createBuiltInSigner();
+        commitRenderedRig(builtIn, { mode: 'builtin', name: builtIn.name, error: errorMessage });
       };
-
-      if (vrmFile) {
-        rigReadyRef.current = false;
-        loadVRMAvatarFromFile(vrmFile)
-          .then((loaded) => {
-            if (cancelled) {
-              loaded.adapter.dispose();
-              return;
-            }
-            swapToRig(loaded.adapter, {
-              mode: 'vrm',
-              name: vrmFile.name,
-              vrmVersion: loaded.vrmVersion,
-              error: null,
-            });
-          })
-          .catch((err: unknown) => {
-            if (cancelled) return;
-            const msg = err instanceof Error ? err.message : 'Could not load .vrm avatar file.';
-            applyBuiltInFallback(msg);
-          });
-      } else if (defaultAvatarUrl) {
-        // Keep the built-in signer active and ready while silently checking for default.vrm.
-        applyBuiltInFallback(null);
-        loadVRMAvatarFromUrl(defaultAvatarUrl)
-          .then((loaded) => {
-            if (cancelled) {
-              loaded.adapter.dispose();
-              return;
-            }
-            swapToRig(loaded.adapter, {
-              mode: 'vrm',
-              name: loaded.adapter.name,
-              vrmVersion: loaded.vrmVersion,
-              error: null,
-            });
-          })
-          .catch(() => {
-            // Silent graceful fallback when default.vrm is absent or unavailable.
-            if (!cancelled) {
-              applyBuiltInFallback(null);
-            }
-          });
-      } else {
-        applyBuiltInFallback(null);
-      }
+      const selected = vrmFile ? loadVRMAvatarFromFile(vrmFile) : defaultAvatarUrl ? loadVRMAvatarFromUrl(defaultAvatarUrl) : null;
+      if (!selected) applyBuiltInFallback(null);
+      else selected.then((loaded) => {
+        if (cancelled) { loaded.adapter.dispose(); return; }
+        commitRenderedRig(loaded.adapter, { mode: 'vrm', name: vrmFile?.name ?? loaded.adapter.name, vrmVersion: loaded.vrmVersion, error: null });
+      }).catch((err: unknown) => {
+        if (cancelled) return;
+        applyBuiltInFallback(err instanceof Error ? err.message : 'Could not load selected local VRM.');
+      });
 
       return () => {
         cancelled = true;

@@ -149,6 +149,8 @@ export interface ISLExportState {
   activeGloss: string | null;
   avatarMode: 'builtin' | 'vrm';
   avatarName: string;
+  avatarError?: string | null;
+  renderError?: string | null;
   sourceLanguage: string;
   planVersion: string;
   translationBackend: TranslationBackend;

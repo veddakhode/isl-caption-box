@@ -60,7 +60,7 @@ Script / .srt / .vtt / Live Mic / YouTube Auto-Captions
         ├─ qa_governance.py   L5 fail-closed signer consent-revocation ledger, Deaf QA rubric, CDI detector
         └─ api.py             REST + WS /api/ws/stream (GET /health, /languages, /lexicon, /streaming/capabilities)
   └─▶ apps/web/ (Vite + React + TypeScript + Three.js + @pixiv/three-vrm)
-        ├─ Real sculpted VRM 1.0 avatar (`apps/web/public/avatars/default.vrm`, 64.46 MB, Git LFS)
+        ├─ Built-in preview signer; optional operator-reviewed local VRM (historical disputed VRM excluded from builds)
         ├─ Custom normalized-bone solver (no kalidokit), FK signing-envelope clamp, Hand Clarity shirt shader
         ├─ Toggleable Live Stream (L4) panel (`LiveStreamPanel.tsx` + `useLiveStream.ts`, hidden in `?export=1`)
         └─ Deterministic `window.__ISL_EXPORT_API__` for frame-exact alpha capture
@@ -157,5 +157,5 @@ Exits non-zero whenever a commercial manifest contains unconsented, revoked, exp
 ## License & Attribution
 - Code in this repository is released under the **MIT License** ([LICENSE](LICENSE)).
 - Commercial track permits **MIT / Apache-2.0 / CC0 1.0 / CC BY 4.0 / BSD-2/3-Clause / Consented-Commercial** only. Non-commercial datasets (`iSign`, `ISLTranslate`, `glosl-isl`, `ISL-Fingerspelling`) are strictly isolated from commercial builds via `ml/isl_ml/provenance.py`.
-- **Avatar metadata caveat:** `apps/web/public/avatars/default.vrm` originates from `TLTMedia/valid-vrm-avatars` (stated **CC BY 4.0**, derived from Google Research VALID), but its embedded Blender `VRMC_vrm.meta` block retains default placeholder flags. Verify upstream or re-export updated CC BY 4.0 metadata before public or commercial redistribution.
+- **Avatar metadata caveat:** `apps/web/public/avatars/default.vrm` originates from `TLTMedia/valid-vrm-avatars` (stated **CC BY 4.0**, derived from Google Research VALID), but its embedded Blender `VRMC_vrm.meta` block retains default placeholder flags. Verify upstream rights before any redistribution. The historical asset is excluded from Vite and Docker builds; see `deploy/README.md` for an explicit reviewed local mount.
 - **High-stakes disclaimer:** Generated ISL captions must **not** replace a Certified Deaf Interpreter (CDI) in medical, legal, emergency, or critical financial contexts.
