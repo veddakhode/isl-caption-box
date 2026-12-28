@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import io
 import json
+import math
 from pathlib import Path
 import tarfile
 from typing import Any, Literal, Mapping, Sequence
@@ -227,6 +228,7 @@ class HolisticSample:
     part_masks: dict[SemanticPart, Any]
     # Optional metadata for diagnostics:
     metadata: dict[str, Any] = field(default_factory=dict)
+    timestamps_sec: Any | None = None
 
     @property
     def num_frames(self) -> int:
@@ -311,7 +313,7 @@ def normalize_holistic_parts(
     def _norm(xyz: Any, mask: Any) -> Any:
         normed = (xyz - origin[None, None, :]) / scale
         normed[~mask] = 0.0
-        return normed.reshape(T, -1).astype(np.float32)
+        return normed.reshape(T, xyz.shape[1] * POSE_COORDS).astype(np.float32)
 
     parts: dict[SemanticPart, Any] = {
         "body": _norm(body, body_mask),
@@ -443,14 +445,31 @@ def split_543_array_to_parts(
     )
 
 
-def _crop_or_pad_array(arr: Any, max_frames: int) -> tuple[Any, int]:
+def _clip_frames(parts: dict, masks: dict, max_frames: int | None) -> int:
+    """Crop only. Padding belongs to collation and is never a real frame."""
+    original = int(parts["body"].shape[0])
+    if original == 0:
+        raise ValueError("Empty pose clip cannot be used for training.")
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError("max_frames must be positive.")
+    length = original if max_frames is None else min(original, max_frames)
+    for p in PART_ORDER:
+        parts[p] = parts[p][:length]
+        masks[p] = masks[p][:length]
+    if not any(mask.any() for mask in masks.values()):
+        raise ValueError("Pose clip has no tracked landmarks in its retained frames.")
+    return original
+
+
+def _timestamps(fps: float, count: int, frames: Sequence[Mapping[str, Any]] | None = None) -> Any:
     np = _require_numpy()
-    T = int(arr.shape[0])
-    if T >= max_frames:
-        return arr[:max_frames], max_frames
-    pad_shape = (max_frames - T,) + arr.shape[1:]
-    pad = np.zeros(pad_shape, dtype=arr.dtype)
-    return np.concatenate([arr, pad], axis=0), T
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Pose FPS must be finite and positive.")
+    values = (np.arange(count, dtype=np.float64) / fps if frames is None else
+              np.asarray([f.get("t", f.get("frame", i) / fps) for i, f in enumerate(frames)], dtype=np.float64))
+    if values.shape != (count,) or not np.isfinite(values).all() or (values < 0).any() or (np.diff(values) <= 0).any():
+        raise ValueError("Pose timestamps must be finite, nonnegative and strictly increasing.")
+    return values
 
 
 class LexiconManifestDataset:
@@ -531,10 +550,9 @@ class LexiconManifestDataset:
         else:
             fps, parts, masks = load_preview_json_parts(path)
 
-        if self.max_frames is not None:
-            for p in PART_ORDER:
-                parts[p], _ = _crop_or_pad_array(parts[p], self.max_frames)
-                masks[p], _ = _crop_or_pad_array(masks[p], self.max_frames)
+        frames = None if path.suffix.lower() == ".pose" else json.loads(path.read_text(encoding="utf-8"))["sampled_frames"]
+        original = _clip_frames(parts, masks, self.max_frames)
+        timestamps = _timestamps(fps, original, frames)[:parts["body"].shape[0]]
 
         gloss_tokens = [rec["gloss"]]
         nmm_tags = [t if t in NMM_TO_ID else "neutral" for t in rec["nmm_default"]]
@@ -550,7 +568,8 @@ class LexiconManifestDataset:
             nmm_ids=[NMM_TO_ID[t] for t in nmm_tags],
             parts=parts,
             part_masks=masks,
-            metadata={"source_path": path.as_posix()},
+            metadata={"source_path": path.as_posix(), "source_sample_count": original},
+            timestamps_sec=timestamps,
         )
 
 
@@ -682,10 +701,9 @@ class GloslISLTarShardDataset:
             arr = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
 
         parts, masks = split_543_array_to_parts(arr, component_order=self.component_order)
-        if self.max_frames is not None:
-            for p in PART_ORDER:
-                parts[p], _ = _crop_or_pad_array(parts[p], self.max_frames)
-                masks[p], _ = _crop_or_pad_array(masks[p], self.max_frames)
+        original = _clip_frames(parts, masks, self.max_frames)
+        fps = float(meta.get("fps") or 30.0)
+        timestamps = _timestamps(fps, original)[:parts["body"].shape[0]]
 
         raw_gloss = meta.get("gloss") or meta.get("glosses") or meta.get("text") or []
         if isinstance(raw_gloss, str):
@@ -708,14 +726,15 @@ class GloslISLTarShardDataset:
             dataset=GLOSL_ISL_REPO_ID,
             license=GLOSL_ISL_LICENSE,
             commercial_safe=False,
-            fps=float(meta.get("fps") or 30.0),
+            fps=fps,
             gloss_tokens=gloss_tokens,
             gloss_ids=self.vocab.encode(gloss_tokens, add_bos_eos=True),
             nmm_tags=nmm_tags,
             nmm_ids=[NMM_TO_ID[t] for t in nmm_tags],
             parts=parts,
             part_masks=masks,
-            metadata={"shard": tar_path.name, "member": member_name},
+            metadata={"shard": tar_path.name, "member": member_name, "source_sample_count": original},
+            timestamps_sec=timestamps,
         )
 
 
@@ -742,6 +761,8 @@ def collate_holistic_batch(
         raise ValueError("Cannot collate an empty batch.")
 
     B = len(samples)
+    if any(s.num_frames <= 0 for s in samples):
+        raise ValueError("Cannot collate an empty pose clip.")
     T_max = max(s.num_frames for s in samples)
     L_max = max(len(s.gloss_ids) for s in samples)
     N_max = max(len(s.nmm_ids) for s in samples)
@@ -757,11 +778,18 @@ def collate_holistic_batch(
     gloss_mask = torch.zeros((B, L_max), dtype=torch.bool)
     nmm_ids = torch.full((B, N_max), pad_nmm_id, dtype=torch.long)
     lengths = torch.zeros((B,), dtype=torch.long)
+    timestamps = torch.full((B, T_max), float("nan"), dtype=torch.float64)
+    fps = torch.tensor([s.fps for s in samples], dtype=torch.float64)
 
     for i, s in enumerate(samples):
         T = s.num_frames
         lengths[i] = T
         frame_mask[i, :T] = True
+        times = _timestamps(s.fps, T) if s.timestamps_sec is None else s.timestamps_sec
+        times = torch.as_tensor(times, dtype=torch.float64)
+        if times.shape != (T,) or not torch.isfinite(times).all() or (times < 0).any() or (times.diff() <= 0).any():
+            raise ValueError("Invalid timestamps for pose clip.")
+        timestamps[i, :T] = times
         for p in PART_ORDER:
             parts_out[p][i, :T] = torch.from_numpy(s.parts[p])
             part_masks_out[p][i, :T] = torch.from_numpy(s.part_masks[p])
@@ -780,5 +808,7 @@ def collate_holistic_batch(
         "gloss_mask": gloss_mask,
         "nmm_ids": nmm_ids,
         "lengths": lengths,
+        "timestamps_sec": timestamps,
+        "fps": fps,
         "sample_ids": [s.sample_id for s in samples],
     }

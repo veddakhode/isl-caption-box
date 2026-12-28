@@ -275,30 +275,41 @@ def build_gloss_to_pose_model(config: GlossToPoseConfig) -> Any:
             *,
             gloss_mask: Any | None = None,
             target_lengths: Any | None = None,
+            target_masks: Mapping[SemanticPart, Any] | None = None,
         ) -> dict[str, Any]:
             """Teacher-forced training forward returning cross-entropy + duration losses."""
             memory, pred_tok_dur = self.encode_condition(gloss_ids, nmm_ids, gloss_mask=gloss_mask)
             B, T_l = target_tokens["body"].shape
             device = gloss_ids.device
 
-            # Build shifted-right decoder inputs (<BOS> + tokens) and targets (tokens + <EOS>).
+            # Preserve aligned time slots. Missing observations are ignored, not fake code labels.
+            if target_lengths is None:
+                target_lengths = torch.full((B,), T_l, dtype=torch.long, device=device)
+            if target_lengths.shape != (B,) or ((target_lengths < 1) | (target_lengths > T_l)).any():
+                raise ValueError("Invalid latent target lengths.")
+            positions = torch.arange(T_l, device=device)[None, :]
+            within = positions < target_lengths[:, None]
             dec_in = torch.zeros((B, T_l + 1, self.config.d_model), device=device, dtype=memory.dtype)
             targets_shifted: dict[SemanticPart, Any] = {}
             for p in PART_ORDER:
                 tok = target_tokens[p]
-                bos_col = torch.full((B, 1), self.part_bos_ids[p], dtype=torch.long, device=device)
-                eos_col = torch.full((B, 1), self.part_eos_ids[p], dtype=torch.long, device=device)
-                inp_p = torch.cat([bos_col, tok], dim=1)
-                tgt_p = torch.cat([tok, eos_col], dim=1)
-                if target_lengths is not None:
-                    # Place EOS immediately after each sample's valid latent length; pad thereafter.
-                    pad_id = self.part_pad_ids[p]
-                    for b in range(B):
-                        valid_len = int(target_lengths[b].item())
-                        if 0 <= valid_len < T_l:
-                            inp_p[b, valid_len + 1 :] = pad_id
-                            tgt_p[b, valid_len] = self.part_eos_ids[p]
-                            tgt_p[b, valid_len + 1 :] = pad_id
+                if tok.shape != (B, T_l):
+                    raise ValueError("All part streams must have aligned token shapes.")
+                observed = within & (tok != -1)
+                if target_masks is not None:
+                    if target_masks[p].shape != tok.shape:
+                        raise ValueError("Latent target mask shape does not match tokens.")
+                    observed = observed & target_masks[p].bool()
+                if ((tok[observed] < 0) | (tok[observed] >= self.config.codebook_sizes[p])).any():
+                    raise ValueError("Observed target contains an invalid codebook index.")
+                pad = self.part_pad_ids[p]
+                cleaned = tok.masked_fill(~observed, pad)
+                bos = torch.full((B, 1), self.part_bos_ids[p], dtype=torch.long, device=device)
+                pad_col = torch.full((B, 1), pad, dtype=torch.long, device=device)
+                inp_p = torch.cat([bos, cleaned], dim=1)
+                tgt_p = torch.cat([cleaned, pad_col], dim=1)
+                end = torch.where(observed, positions + 1, 0).amax(dim=1)
+                tgt_p.scatter_(1, end[:, None], self.part_eos_ids[p])
                 dec_in = dec_in + self.part_embeds[p](inp_p)
                 targets_shifted[p] = tgt_p
 
@@ -342,6 +353,7 @@ def build_gloss_to_pose_model(config: GlossToPoseConfig) -> Any:
                 "duration_loss": dur_loss,
                 "loss_breakdown": {**ce_losses, "duration": dur_loss, "total": total_loss},
                 "logits": logits,
+                "targets_shifted": targets_shifted,
                 "pred_token_durations": pred_tok_dur,
             }
 
@@ -355,61 +367,50 @@ def build_gloss_to_pose_model(config: GlossToPoseConfig) -> Any:
             max_steps: int | None = None,
             temperature: float = 0.8,
         ) -> dict[SemanticPart, Any]:
-            """Autoregressively decode 4 aligned VQ token streams up to predicted duration or EOS."""
+            """Generate aligned code indices; -1 marks ended/missing parts, never EOS-as-code."""
             self.eval()
             memory, pred_tok_dur = self.encode_condition(gloss_ids, nmm_ids, gloss_mask=gloss_mask)
             B = gloss_ids.shape[0]
             device = gloss_ids.device
-            est_steps = int(round(float(pred_tok_dur.sum(dim=1).max().item())))
-            limit = max(1, min(max_steps or max(est_steps, 4), self.config.max_pose_tokens))
-
+            predicted = pred_tok_dur.sum(dim=1).round().long().clamp(min=1, max=self.config.max_pose_tokens)
+            if max_steps is not None and max_steps < 1:
+                raise ValueError("max_steps must be positive.")
+            if max_steps is not None:
+                predicted = predicted.clamp(max=max_steps)
+            limit = int(predicted.max().item())
             generated: dict[SemanticPart, list[Any]] = {p: [] for p in PART_ORDER}
-            cur_inputs = {
-                p: torch.full((B, 1), self.part_bos_ids[p], dtype=torch.long, device=device)
-                for p in PART_ORDER
-            }
+            cur_inputs = {p: torch.full((B, 1), self.part_bos_ids[p], dtype=torch.long, device=device) for p in PART_ORDER}
             mem_pad_mask = None if gloss_mask is None else ~gloss_mask.bool()
-            finished = torch.zeros(B, dtype=torch.bool, device=device)
+            finished = {p: torch.zeros(B, dtype=torch.bool, device=device) for p in PART_ORDER}
 
-            for _ in range(limit):
+            for step in range(limit):
                 step_len = cur_inputs["body"].shape[1]
                 dec_in = torch.zeros((B, step_len, self.config.d_model), device=device, dtype=memory.dtype)
                 for p in PART_ORDER:
                     dec_in = dec_in + self.part_embeds[p](cur_inputs[p])
                 dec_in = self.dec_pos(self.dec_input_norm(dec_in))
-                causal_mask = torch.triu(
-                    torch.ones((step_len, step_len), dtype=torch.bool, device=device), diagonal=1
-                )
-                hidden = self.decoder(
-                    dec_in,
-                    memory,
-                    tgt_mask=causal_mask,
-                    memory_key_padding_mask=mem_pad_mask,
-                )
+                causal_mask = torch.triu(torch.ones((step_len, step_len), dtype=torch.bool, device=device), diagonal=1)
+                hidden = self.decoder(dec_in, memory, tgt_mask=causal_mask, memory_key_padding_mask=mem_pad_mask)
                 last_h = hidden[:, -1, :]
-
-                eos_all = torch.ones(B, dtype=torch.bool, device=device)
                 for p in PART_ORDER:
-                    # Only sample over real codebook indices + EOS (mask out PAD and BOS).
+                    ended = finished[p] | (step >= predicted)
                     logits_p = self.part_heads[p](last_h).clone()
-                    logits_p[:, self.part_pad_ids[p]] = -1e9
-                    logits_p[:, self.part_bos_ids[p]] = -1e9
+                    logits_p[:, self.part_pad_ids[p]] = -torch.inf
+                    logits_p[:, self.part_bos_ids[p]] = -torch.inf
                     if temperature <= 0.0:
                         next_tok = torch.argmax(logits_p, dim=-1)
                     else:
-                        probs = F.softmax(logits_p / temperature, dim=-1)
-                        next_tok = torch.multinomial(probs, num_samples=1).squeeze(-1)
-                    is_eos = next_tok == self.part_eos_ids[p]
-                    eos_all = eos_all & is_eos
-                    clamped = next_tok.clamp(max=self.config.codebook_sizes[p] - 1)
-                    generated[p].append(clamped)
-                    cur_inputs[p] = torch.cat([cur_inputs[p], next_tok.unsqueeze(1)], dim=1)
-
-                finished = finished | eos_all
-                if finished.all():
+                        next_tok = torch.multinomial(F.softmax(logits_p / temperature, dim=-1), num_samples=1).squeeze(-1)
+                    eos = next_tok == self.part_eos_ids[p]
+                    finished[p] = ended | eos
+                    generated[p].append(next_tok.masked_fill(finished[p], -1))
+                    cur_inputs[p] = torch.cat([cur_inputs[p], next_tok.masked_fill(finished[p], self.part_pad_ids[p]).unsqueeze(1)], dim=1)
+                if all(done.all() for done in finished.values()):
                     break
-
-            return {p: torch.stack(generated[p], dim=1) for p in PART_ORDER}
+            result = {p: torch.stack(generated[p], dim=1) for p in PART_ORDER}
+            present = torch.stack([result[p] >= 0 for p in PART_ORDER]).any(dim=(0, 1))
+            width = int(torch.where(present, torch.arange(present.numel(), device=device) + 1, 0).max().item())
+            return {p: seq[:, :width] for p, seq in result.items()}
 
     return GlossToPoseTransformer(config)
 
@@ -507,7 +508,9 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
     device = torch.device(
         args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    vq_payload = torch.load(vq_ckpt_path, map_location=device, weights_only=False)
+    vq_payload = torch.load(vq_ckpt_path, map_location=device, weights_only=True)
+    if vq_payload.get("temporal_contract") != "true_frames_masked_v1" and not getattr(args, "allow_legacy_vqvae", False):
+        raise ValueError("Legacy VQ-VAE uses old padding/mask semantics; retrain Stage 1 or explicitly pass --allow-legacy-vqvae for experimental comparison.")
     vq_cfg = VQVAEConfig.from_dict(vq_payload["config"])
     vqvae = build_disentangled_vqvae(vq_cfg).to(device)
     vqvae.load_state_dict(vq_payload["state_dict"])
@@ -523,7 +526,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         num_encoder_layers=args.num_encoder_layers,
         num_decoder_layers=args.num_decoder_layers,
         dim_feedforward=args.dim_feedforward,
-        max_pose_tokens=max(4, args.max_frames // vq_cfg.temporal_downsample + 4),
+        max_pose_tokens=max(4, (args.max_frames + vq_cfg.temporal_downsample - 1) // vq_cfg.temporal_downsample + 4),
         temporal_downsample=vq_cfg.temporal_downsample,
     )
     model = build_gloss_to_pose_model(model_cfg).to(device)
@@ -566,10 +569,11 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
             gloss_ids = batch["gloss_ids"].to(device)
             gloss_mask = batch["gloss_mask"].to(device)
             nmm_ids = batch["nmm_ids"].to(device)
-            lengths_l = (batch["lengths"].to(device) // vq_cfg.temporal_downsample).clamp(min=1)
+            lengths = batch["lengths"].to(device)
+            lengths_l = (lengths + vq_cfg.temporal_downsample - 1) // vq_cfg.temporal_downsample
 
             with torch.no_grad():
-                target_tokens = vqvae.encode(parts, part_masks=part_masks)
+                target_tokens, target_masks = vqvae.encode_with_masks(parts, part_masks=part_masks, lengths=lengths)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -579,6 +583,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
                     target_tokens=target_tokens,
                     gloss_mask=gloss_mask,
                     target_lengths=lengths_l,
+                    target_masks=target_masks,
                 )
                 loss = out["loss"]
 
@@ -606,6 +611,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
     torch.save(
         {
             "config": model_cfg.to_dict(),
+            "temporal_contract": "true_frames_masked_v1",
+            "vqvae_temporal_contract": vq_payload.get("temporal_contract", "legacy"),
             "vqvae_config": vq_cfg.to_dict(),
             "vocab": dataset.vocab.to_dict(),
             "state_dict": model.state_dict(),
@@ -621,6 +628,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         report,
         extra={
             "model_type": "GlossToPoseTransformer",
+            "temporal_contract": "true_frames_masked_v1",
+            "vqvae_temporal_contract": vq_payload.get("temporal_contract", "legacy"),
             "model_config": model_cfg.to_dict(),
             "vqvae_checkpoint": vq_ckpt_path.as_posix(),
             "training_config": {
@@ -643,6 +652,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Train or dry-run validate the Gloss/NMM-conditioned autoregressive Transformer."
     )
+    parser.add_argument("--allow-legacy-vqvae", action="store_true", help="Explicit experimental override for old Stage-1 padding/mask semantics; retraining recommended.")
     parser.add_argument(
         "--track",
         required=True,

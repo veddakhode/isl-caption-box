@@ -163,7 +163,7 @@ def train_vqvae(args: argparse.Namespace) -> int:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out = model(parts, part_masks=part_masks)
+                out = model(parts, part_masks=part_masks, lengths=batch["lengths"].to(device))
                 loss = out["loss"]
 
             if use_scaler:
@@ -198,6 +198,7 @@ def train_vqvae(args: argparse.Namespace) -> int:
     torch.save(
         {
             "config": cfg.to_dict(),
+            "temporal_contract": "true_frames_masked_v1",
             "state_dict": model.state_dict(),
             "training_track": report.training_track,
             "commercial_safe": report.commercial_safe,
@@ -211,6 +212,7 @@ def train_vqvae(args: argparse.Namespace) -> int:
         report,
         extra={
             "model_type": "DisentangledPoseVQVAE",
+            "temporal_contract": "true_frames_masked_v1",
             "model_config": cfg.to_dict(),
             "training_config": {
                 "epochs": args.epochs,

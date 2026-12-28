@@ -62,7 +62,7 @@ class PartVQVAEConfig:
         return 2 ** self.downsample_stages
 
     def validate(self) -> None:
-        if self.input_dim <= 0 or self.hidden_dim <= 0 or self.code_dim <= 0:
+        if self.input_dim <= 0 or self.hidden_dim < 2 or self.code_dim <= 0:
             raise ValueError("input_dim, hidden_dim, and code_dim must be positive.")
         if self.codebook_size < 2:
             raise ValueError("codebook_size must be >= 2.")
@@ -154,6 +154,7 @@ class VQVAEConfig:
             raise ValueError(f"VQVAEConfig.parts must contain exactly {PART_ORDER}.")
         for part in PART_ORDER:
             self.parts[part].validate()
+        _ = self.temporal_downsample
         if self.recon_loss_type not in {"smooth_l1", "l1", "mse"}:
             raise ValueError(f"Unsupported recon_loss_type: {self.recon_loss_type!r}")
 
@@ -212,10 +213,10 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
         def __init__(self, channels: int, dilation: int, dropout: float) -> None:
             super().__init__()
             self.net = nn.Sequential(
-                nn.GroupNorm(num_groups=8 if channels % 8 == 0 else 1, num_channels=channels),
+                nn.GroupNorm(num_groups=8 if channels % 8 == 0 and channels >= 16 else 1, num_channels=channels),
                 nn.SiLU(),
                 nn.Conv1d(channels, channels, kernel_size=3, padding=dilation, dilation=dilation),
-                nn.GroupNorm(num_groups=8 if channels % 8 == 0 else 1, num_channels=channels),
+                nn.GroupNorm(num_groups=8 if channels % 8 == 0 and channels >= 16 else 1, num_channels=channels),
                 nn.SiLU(),
                 nn.Dropout(dropout),
                 nn.Conv1d(channels, channels, kernel_size=3, padding=1),
@@ -269,9 +270,9 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             z_q_flat = emb[indices_flat]
             z_q = z_q_flat.view(B, T_l, C)
 
-            active_flat = flat[valid_flat] if valid_flat.any() else flat
-            active_z_q = z_q_flat[valid_flat] if valid_flat.any() else z_q_flat
-            active_indices = indices_flat[valid_flat] if valid_flat.any() else indices_flat
+            active_flat = flat[valid_flat]
+            active_z_q = z_q_flat[valid_flat]
+            active_indices = indices_flat[valid_flat]
 
             if self.use_ema and self.training and active_flat.shape[0] > 0:
                 with torch.no_grad():
@@ -303,21 +304,25 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
                         self.ema_cluster_size.data[dead_mask] = self.dead_code_threshold
 
                 codebook_loss = active_flat.new_tensor(0.0)
-            else:
+            elif active_flat.shape[0] > 0 and not self.use_ema:
                 codebook_loss = F.mse_loss(active_z_q, active_flat.detach())
+            else:
+                codebook_loss = flat.sum() * 0.0
 
-            commit_loss = F.mse_loss(active_flat, active_z_q.detach()) * self.commitment_cost
+            commit_loss = (F.mse_loss(active_flat, active_z_q.detach()) * self.commitment_cost
+                           if active_flat.shape[0] else flat.sum() * 0.0)
 
             # Straight-through estimator.
             z_st = z_perm + (z_q - z_perm).detach()
+            z_st = z_st.masked_fill(~valid_flat.reshape(B, T_l, 1), 0.0)
             z_st = z_st.permute(0, 2, 1).contiguous()
-            indices = indices_flat.view(B, T_l)
+            indices = indices_flat.view(B, T_l).masked_fill(~valid_flat.reshape(B, T_l), -1)
 
             with torch.no_grad():
                 hist = torch.bincount(active_indices, minlength=self.codebook_size).float()
                 probs = hist / hist.sum().clamp_min(1.0)
                 entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum()
-                perplexity = torch.exp(entropy)
+                perplexity = torch.exp(entropy) if active_indices.numel() else entropy.new_tensor(0.0)
 
             return {
                 "quantized": z_st,
@@ -358,54 +363,87 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             dec_layers.append(nn.Conv1d(h, pcfg.input_dim, kernel_size=3, padding=1))
             self.decoder = nn.Sequential(*dec_layers)
 
-        def encode(self, x: Any, mask: Any | None = None) -> tuple[Any, Any]:
-            # x: (B, T, D_part)
-            z_e = self.encoder(x.transpose(1, 2).contiguous())
-            mask_l = None
-            if mask is not None:
-                ds = self.config.temporal_downsample
-                if ds > 1:
-                    pooled = F.avg_pool1d(mask.float().unsqueeze(1), kernel_size=ds, stride=ds)
-                    mask_l = pooled.squeeze(1) > 0.5
-                else:
-                    mask_l = mask.bool()
-                if mask_l.shape[1] != z_e.shape[2]:
-                    mask_l = F.interpolate(mask.float().unsqueeze(1), size=z_e.shape[2], mode="nearest").squeeze(1) > 0.5
+        def _encode_features(self, x: Any, mask: Any | None, lengths: Any | None) -> tuple[Any, Any, list[int]]:
+            # GroupNorm must not see unrelated clips' padding. Batch equal widths.
+            B, T, _ = x.shape
+            ds = self.config.temporal_downsample
+            lens = [T] * B if lengths is None else lengths.tolist()
+            if len(lens) != B or any(n < 1 or n > T for n in lens):
+                raise ValueError("Invalid true pose frame lengths.")
+            mask = torch.ones((B, T), dtype=torch.bool, device=x.device) if mask is None else mask.bool()
+            if mask.shape != (B, T):
+                raise ValueError("Part mask must match pose batch/time axes.")
+            max_latent = max((n + ds - 1) // ds for n in lens)
+            groups: dict[int, list[int]] = {}
+            for i, n in enumerate(lens):
+                groups.setdefault((n + ds - 1) // ds * ds, []).append(i)
+            encoded: list[Any] = [None] * B
+            masks: list[Any] = [None] * B
+            for width, items in groups.items():
+                limit = min(T, width)
+                group_lens = torch.tensor([lens[i] for i in items], device=x.device)
+                valid = mask[items, :limit] & (torch.arange(limit, device=x.device)[None, :] < group_lens[:, None])
+                clean = x[items, :limit].masked_fill(~valid.unsqueeze(-1), 0.0)
+                clean = F.pad(clean, (0, 0, 0, width - limit))
+                valid = F.pad(valid, (0, width - limit), value=False)
+                z = self.encoder(clean.transpose(1, 2).contiguous())
+                latent = valid.reshape(len(items), -1, ds).any(dim=-1)
+                z = F.pad(z, (0, max_latent - z.shape[-1]))
+                latent = F.pad(latent, (0, max_latent - latent.shape[-1]), value=False)
+                for j, i in enumerate(items):
+                    encoded[i] = z[j:j+1]
+                    masks[i] = latent[j:j+1]
+            return torch.cat(encoded), torch.cat(masks), lens
+
+        def encode(self, x: Any, mask: Any | None = None, lengths: Any | None = None) -> tuple[Any, Any, Any]:
+            z_e, mask_l, _ = self._encode_features(x, mask, lengths)
             vq = self.quantizer(z_e, mask_latent=mask_l)
-            return vq["indices"], vq["quantized"]
+            return vq["indices"], vq["quantized"], mask_l
 
         def decode_indices(self, indices: Any, target_length: int | None = None) -> Any:
-            z_q = self.quantizer.lookup(indices)
-            recon = self.decoder(z_q).transpose(1, 2).contiguous()
+            if indices.shape[1] == 0:
+                return self.quantizer.embedding.weight.new_zeros((indices.shape[0], 0, self.config.input_dim))
+            valid = indices >= 0
+            if ((indices < -1) | (indices >= self.config.codebook_size)).any():
+                raise ValueError("Invalid codebook index; only -1 is a missing-token sentinel.")
+            ds = self.config.temporal_downsample
+            total_frames = indices.shape[1] * ds
+            recons = []
+            for i in range(indices.shape[0]):
+                present = valid[i].nonzero().flatten()
+                n = int(present[-1].item()) + 1 if present.numel() else 0
+                if not n:
+                    recons.append(self.quantizer.embedding.weight.new_zeros((1, total_frames, self.config.input_dim)))
+                    continue
+                z_q = self.quantizer.lookup(indices[i:i+1, :n].clamp_min(0)).masked_fill(~valid[i:i+1, :n].unsqueeze(1), 0.0)
+                recon = self.decoder(z_q).transpose(1, 2).contiguous()
+                recons.append(F.pad(recon, (0, 0, 0, total_frames - recon.shape[1])))
+            recon = torch.cat(recons)
+            valid_frames = valid.repeat_interleave(ds, dim=1)
             if target_length is not None and recon.shape[1] != target_length:
-                recon = F.interpolate(
-                    recon.transpose(1, 2), size=target_length, mode="linear", align_corners=False
-                ).transpose(1, 2)
-            return recon
+                if target_length <= 0:
+                    raise ValueError("target_length must be positive when there are generated tokens.")
+                recon = F.interpolate(recon.transpose(1, 2), size=target_length, mode="linear", align_corners=False).transpose(1, 2)
+                valid_frames = F.interpolate(valid_frames.float().unsqueeze(1), size=target_length, mode="nearest").squeeze(1).bool()
+            return recon.masked_fill(~valid_frames.unsqueeze(-1), 0.0)
 
-        def forward(self, x: Any, mask: Any | None = None) -> dict[str, Any]:
+        def forward(self, x: Any, mask: Any | None = None, lengths: Any | None = None) -> dict[str, Any]:
             T = x.shape[1]
-            z_e = self.encoder(x.transpose(1, 2).contiguous())
-            mask_l = None
-            if mask is not None:
-                ds = self.config.temporal_downsample
-                if ds > 1:
-                    mask_l = F.interpolate(
-                        mask.float().unsqueeze(1), size=z_e.shape[2], mode="nearest"
-                    ).squeeze(1) > 0.5
-                else:
-                    mask_l = mask.bool()
+            ds = self.config.temporal_downsample
+            z_e, mask_l, lens = self._encode_features(x, mask, lengths)
             vq = self.quantizer(z_e, mask_latent=mask_l)
-            recon = self.decoder(vq["quantized"]).transpose(1, 2).contiguous()
-            if recon.shape[1] != T:
-                recon = recon[:, :T, :] if recon.shape[1] > T else F.pad(recon, (0, 0, 0, T - recon.shape[1]))
-            return {
-                "recon": recon,
-                "indices": vq["indices"],
-                "codebook_loss": vq["codebook_loss"],
-                "commit_loss": vq["commit_loss"],
-                "perplexity": vq["perplexity"],
-            }
+            recons: list[Any] = [None] * len(lens)
+            groups: dict[int, list[int]] = {}
+            for i, n in enumerate(lens):
+                groups.setdefault((n + ds - 1) // ds, []).append(i)
+            for width, items in groups.items():
+                z = vq["quantized"][items, :, :width]
+                recon = self.decoder(z).transpose(1, 2).contiguous()
+                for j, i in enumerate(items):
+                    n = lens[i]
+                    recons[i] = F.pad(recon[j:j+1, :n], (0, 0, 0, T - n))
+            return {"recon": torch.cat(recons), "indices": vq["indices"], "latent_mask": mask_l,
+                    "codebook_loss": vq["codebook_loss"], "commit_loss": vq["commit_loss"], "perplexity": vq["perplexity"]}
 
     class DisentangledPoseVQVAE(nn.Module):
         """Four-part disentangled pose tokenizer (`body`, `left_hand`, `right_hand`, `face`)."""
@@ -423,15 +461,16 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             return F.smooth_l1_loss(pred, target, beta=0.1, reduction="none")
 
         @torch.no_grad()
-        def encode(
-            self,
-            part_inputs: Mapping[SemanticPart, Any],
-            part_masks: Mapping[SemanticPart, Any] | None = None,
-        ) -> dict[SemanticPart, Any]:
-            return {
-                p: self.parts[p].encode(part_inputs[p], None if part_masks is None else part_masks.get(p))[0]
-                for p in PART_ORDER
-            }
+        def encode_with_masks(self, part_inputs: Mapping[SemanticPart, Any], part_masks: Mapping[SemanticPart, Any] | None = None,
+                              lengths: Any | None = None) -> tuple[dict[SemanticPart, Any], dict[SemanticPart, Any]]:
+            encoded = {p: self.parts[p].encode(part_inputs[p], None if part_masks is None else part_masks.get(p), lengths) for p in PART_ORDER}
+            return ({p: encoded[p][0] for p in PART_ORDER}, {p: encoded[p][2] for p in PART_ORDER})
+
+        @torch.no_grad()
+        def encode(self, part_inputs: Mapping[SemanticPart, Any], part_masks: Mapping[SemanticPart, Any] | None = None,
+                   lengths: Any | None = None) -> dict[SemanticPart, Any]:
+            tokens, masks = self.encode_with_masks(part_inputs, part_masks, lengths)
+            return {p: tokens[p].masked_fill(~masks[p], -1) for p in PART_ORDER}
 
         @torch.no_grad()
         def decode(
@@ -448,6 +487,7 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             self,
             part_inputs: Mapping[SemanticPart, Any],
             part_masks: Mapping[SemanticPart, Any] | None = None,
+            lengths: Any | None = None,
         ) -> dict[str, Any]:
             recons: dict[SemanticPart, Any] = {}
             indices: dict[SemanticPart, Any] = {}
@@ -458,12 +498,17 @@ def build_disentangled_vqvae(config: VQVAEConfig | None = None) -> Any:
             for p in PART_ORDER:
                 x = part_inputs[p]
                 mask = None if part_masks is None else part_masks.get(p)
-                out = self.parts[p](x, mask=mask)
+                if lengths is not None:
+                    frame_mask = torch.arange(x.shape[1], device=x.device)[None, :] < lengths[:, None]
+                    mask = frame_mask if mask is None else mask.bool() & frame_mask
+                out = self.parts[p](x, mask=mask, lengths=lengths)
                 recon = out["recon"]
                 recons[p] = recon
                 indices[p] = out["indices"]
                 perplexities[p] = out["perplexity"]
 
+                if mask is not None:
+                    x = x.masked_fill(~mask.unsqueeze(-1), 0.0)
                 err = self._recon_criterion(recon, x).mean(dim=-1)  # (B, T)
                 if mask is not None:
                     w = mask.float()

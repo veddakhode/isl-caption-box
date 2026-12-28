@@ -2,6 +2,16 @@
 
 > **Honest Status Notice:** This directory ships the **MIT-licensed training scaffold** only (license-provenance wall, dataset loaders, Disentangled Part-Aware VQ-VAE, Gloss/NMM-Conditioned Autoregressive Transformer, and `CaptionPlan` v1.0.0 exporter). **No pretrained neural weights and no non-commercial datasets are bundled or fabricated.**
 
+## Temporal contract and checkpoint compatibility
+
+New training runs use `temporal_contract: true_frames_masked_v1` in their checkpoint and provenance sidecar. Dataset `max_frames` now crops only; collation pads to the batch maximum and preserves retained lengths, source timestamps, FPS and per-part tracking masks. At default 4× downsample, 48 observed frames yield 12 latent slots, not 64; the final partial block is kept. A latent block is eligible if at least one frame tracks that part. Unobserved blocks never train codebook EMA or commitment or produce a false Stage-2 code target. Empty/untracked clips fail clearly.
+
+Stage 2 ignores missing observations in cross-entropy without compressing aligned time positions; duration is predicted in latent observation slots, and EOS follows each part's last observed block. `generate()` stops parts and samples independently, returning aligned indices with `-1` for missing/ended parts, never fake EOS-as-code motion. `max_steps` caps individual predicted duration. `decode()` accepts `-1` and zeros those missing frames; this numeric mask is **not** a valid sign. Entirely ended output has zero time slots. Preview files have sampled, potentially nonuniform timestamps, retained but not yet used for physical-time duration training. Prefer full-rate binary `.pose` data for actual model training; previews omit face and many body landmarks. No missing-part imputation, physical-time calibration, or sign accuracy is claimed.
+
+Checkpoint parameter shapes stay unchanged, but earlier learned behavior/losses cannot be considered corrected. Keep older runs untouched. Retrain both stages into a **new output directory** with reviewed data and held-out validation. Stage 2 rejects legacy Stage-1 checkpoints by default; `--allow-legacy-vqvae` is an explicit experimental-only override and records the legacy source contract.
+
+CPU regressions use synthetic landmarks and small models: `pip install -e 'ml[train,dev]'` then `pytest ml/tests`.
+
 ## Architecture Overview
 
 ```text
