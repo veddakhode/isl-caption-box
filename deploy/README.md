@@ -20,7 +20,7 @@ Then open:
 
 Baseline mode (`INSTALL_INDIC=0`) uses offline Unicode script detection across all 22 scheduled Indian languages plus the procedural baseline (and any CC BY 4.0 `manifest.json` + `.pose` files placed in `data/lexicon/`). No Hugging Face token is required.
 
-Both services publish loopback-only by default. Do not change this to a public bind without separate account authentication and a security/privacy review. Override the published web port with `WEB_PORT`:
+Both services publish loopback-only by default. The CLI refuses a non-loopback listener unless explicitly given `--allow-isolated-network-bind`. The pipeline image uses this flag solely to communicate with its web proxy on the isolated Compose network. The flag does not authenticate users, authorize public deployment, or restrict Docker host-port publishing; keep both published addresses on `127.0.0.1`. Do not expose the stack through a public bind, tunnel, or public reverse proxy without separate account authentication and a security/privacy review. Override the published web port with `WEB_PORT`:
 
 ```bash
 WEB_PORT=3000 docker compose -f deploy/docker-compose.yml up --build
