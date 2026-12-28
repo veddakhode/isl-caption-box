@@ -331,8 +331,10 @@ def holistic_sequence_to_caption_plan(
                 "source_word": gloss.lower(),
                 "start_sec": s_t,
                 "end_sec": e_t,
-                # Uses v1.0.0 schema enum 'lexicon'; provenance & neural origin are disclosed explicitly in warnings.
-                "pose_source": "lexicon",
+                # Older v1.0 readers know this is an unvalidated preview, not real capture.
+                # New readers distinguish neural generation via the additive origin field.
+                "pose_source": "procedural_baseline",
+                "pose_origin": "neural_generated",
                 "nmm": valid_nmm[0],
             }
         )
@@ -389,7 +391,7 @@ def holistic_sequence_to_caption_plan(
 
     warnings = [
         "Frames exported from decoded L3 neural pose sequence (isl_ml.export_to_plan); "
-        "pose_source='lexicon' is emitted for CaptionPlan v1.0.0 schema compatibility."
+        "pose_origin='neural_generated'; this is an unvalidated model preview, not a native signer capture."
     ]
     if provenance_meta is not None:
         track = provenance_meta.get("training_track", "unknown")

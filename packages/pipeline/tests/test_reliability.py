@@ -116,7 +116,7 @@ def test_commercial_server_refuses_research_override(tmp_path: Path) -> None:
     for endpoint in ("/api/plan", "/api/translate", "/api/stream-chunk"):
         request = {"text": "Quantum.", "allow_non_commercial": True, "prefer_neural": False}
         if endpoint == "/api/stream-chunk":
-            request["session_id"] = "research"
+            request["session_id"] = client.post("/api/stream-session").json()["session_id"]
         assert client.post(endpoint, json=request).status_code == 400
 
     research = TestClient(create_app(lexicon_manifest=path, allow_non_commercial=True))

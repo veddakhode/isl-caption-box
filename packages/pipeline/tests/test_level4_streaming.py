@@ -206,11 +206,12 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
     assert caps["webrtcvad"] == expected["webrtcvad"]
     assert caps["websockets"] == expected["websockets"]
 
+    token = client.post("/api/stream-session").json()["session_id"]
     with client.websocket_connect("/api/ws/stream") as ws:
         # Partial chunk accumulates in SOV lookahead buffer without premature flush.
         ws.send_json(
             {
-                "session_id": "ws-test-1",
+                "session_id": token,
                 "text": "I am going",
                 "timestamp_sec": 0.0,
                 "flush": False,
@@ -220,7 +221,7 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
             }
         )
         msg1 = ws.receive_json()
-        assert msg1["session_id"] == "ws-test-1"
+        assert msg1["session_id"] == token
         assert msg1["flushed"] is False
         assert msg1["pending_text"] == "I am going"
         assert isinstance(msg1["processing_ms"], (int, float)) and msg1["processing_ms"] >= 0.0
@@ -229,7 +230,7 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
         # Rolling overlap + sentence boundary emits ISL SOV gloss tokens.
         ws.send_json(
             {
-                "session_id": "ws-test-1",
+                "session_id": token,
                 "text": "am going to school tomorrow.",
                 "timestamp_sec": 0.8,
                 "flush": False,
@@ -253,7 +254,7 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
         # Invalid source_lang returns a structured error without killing the socket.
         ws.send_json(
             {
-                "session_id": "ws-test-1",
+                "session_id": token,
                 "text": "hello",
                 "source_lang": "xx_Invalid",
             }
@@ -265,7 +266,7 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
         # Reset-only clears buffer cleanly.
         ws.send_json(
             {
-                "session_id": "ws-test-1",
+                "session_id": token,
                 "text": "",
                 "timestamp_sec": 1.0,
                 "flush": False,
@@ -283,7 +284,7 @@ def test_streaming_capabilities_and_websocket_if_fastapi_installed() -> None:
         # Partial text + manual flush emits immediately with flush_reason == manual_flush.
         ws.send_json(
             {
-                "session_id": "ws-test-1",
+                "session_id": token,
                 "text": "Good morning",
                 "timestamp_sec": 1.5,
                 "flush": True,

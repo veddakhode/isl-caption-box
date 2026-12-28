@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .runtime_consent import RuntimeConsentGate
 from .schema import (
     FaceState,
     NMMTag,
@@ -683,6 +684,9 @@ class Lexicon:
         self.local_entries: dict[str, LexiconEntry] = {}
         self._local_candidates: dict[str, list[LexiconEntry]] = {}
         self._failed_candidates: set[int] = set()
+        self._consent_gate = RuntimeConsentGate()
+        self._consent_fields: dict[int, dict[str, Any]] = {}
+        self._reported_consent_denials: set[tuple[int, str]] = set()
         self.baseline_entries: dict[str, LexiconEntry] = dict(PROCEDURAL_BASELINE_BANK)
         self.refused_entries: list[dict[str, str]] = []
         self.warnings: list[str] = []
@@ -724,6 +728,8 @@ class Lexicon:
         self.local_entries.clear()
         self._local_candidates.clear()
         self._failed_candidates.clear()
+        self._consent_fields.clear()
+        self._reported_consent_denials.clear()
         for item in iterable:
             if not isinstance(item, dict):
                 continue
@@ -745,6 +751,21 @@ class Lexicon:
                 continue
 
             dataset = str(item.get("source_dataset") or item.get("dataset") or manifest_dataset or "custom")
+            consent_fields = {
+                "signer_id": item.get("signer_id"),
+                "consent_version": item.get("consent_version"),
+                "commercial_safe": commercial_ok,
+            }
+            denial = self._consent_gate.denial(
+                consent_fields, dataset=dataset, license=license_str,
+                require_commercial=not allow_non_commercial,
+            )
+            if denial:
+                reason = f"Refused lexicon entry '{gloss}' due to runtime consent gate: {denial}."
+                self.refused_entries.append({"gloss": gloss, "license": license_str, "reason": reason})
+                if reason not in self.warnings:
+                    self.warnings.append(reason)
+                continue
             pose_file_rel = item.get("pose_path") or item.get("path")
             kfs: list[tuple[float, PoseState]] = []
             resolved_pose_path: str | None = None
@@ -794,8 +815,22 @@ class Lexicon:
                 notes=str(item.get("notes", "")),
                 commercial_safe=is_approved_commercial_license(license_str, commercial_ok),
             )
+            self._consent_fields[id(candidate)] = consent_fields
             self._local_candidates.setdefault(gloss, []).append(candidate)
             self.local_entries[gloss] = candidate
+
+    def _consent_allowed(self, entry: LexiconEntry) -> bool:
+        fields = self._consent_fields.get(id(entry), {})
+        denial = self._consent_gate.denial(fields, dataset=entry.source_dataset,
+                                           license=entry.license,
+                                           require_commercial=not self.allow_non_commercial)
+        if denial:
+            key = (id(entry), denial)
+            if key not in self._reported_consent_denials:
+                self._reported_consent_denials.add(key)
+                self.warnings.append(f"Refused previously loaded capture '{entry.gloss}' due to runtime consent gate: {denial}.")
+            return False
+        return True
 
     def _ensure_loaded(self, entry: LexiconEntry) -> bool:
         """Lazily load pose keyframes from disk on first access."""
@@ -845,6 +880,8 @@ class Lexicon:
         # Cache failed candidates for this manifest lifetime; reload to retry
         # after fetching missing Git LFS objects or installing pose-format.
         for entry in reversed(self._local_candidates.get(key, [])):
+            if not self._consent_allowed(entry):
+                continue
             if self._ensure_loaded(entry):
                 self.local_entries[key] = entry
                 return entry
@@ -864,7 +901,7 @@ class Lexicon:
         items: list[dict[str, Any]] = []
         for gloss in sorted(self.local_entries):
             entry = self.local_entries[gloss]
-            if id(entry) not in self._failed_candidates:
+            if id(entry) not in self._failed_candidates and self._consent_allowed(entry):
                 seen.add(gloss)
                 items.append(entry.to_metadata())
         for gloss in sorted(self.baseline_entries):
@@ -880,6 +917,7 @@ class Lexicon:
             "local_count": sum(item["pose_source"] == "lexicon" for item in entries),
             "loaded_local_count": sum(item["pose_source"] == "lexicon" and item["keyframe_count"] > 0 for item in entries),
             "configured_local_count": len(self.local_entries),
+            "runtime_consent_mode": "strict" if self._consent_gate.strict else "custom_recordings_only",
             "procedural_baseline_count": len(self.baseline_entries),
             "total_entries": len(entries),
             "refused_entries": list(self.refused_entries),

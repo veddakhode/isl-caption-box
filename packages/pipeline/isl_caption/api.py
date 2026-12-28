@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import contextmanager
+import json
 import math
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -17,7 +21,12 @@ from .gloss import gloss_for_translation, pose_preview_warnings
 from .lexicon import Lexicon
 from .pose_io import build_plan
 from .schema import Cue, SCHEMA_VERSION
-from .streaming import StreamingSessionManager
+from .service_limits import (
+    LocalRequestGuard, MAX_BODY_BYTES, MAX_STREAM_CHARS, MAX_TEXT_CHARS,
+    MAX_WS_MESSAGE_BYTES, WS_IDLE_TIMEOUT_SEC, RequestLimitError,
+    check_cue_budget, configured_hosts, configured_origins,
+)
+from .service_sessions import IssuedStreamSessions, SessionError
 from .subtitles import parse_subtitles
 from .translate import (
     is_neural_translation_available,
@@ -27,41 +36,44 @@ from .translate import (
 )
 
 try:
-    from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+    from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
     from fastapi.middleware.cors import CORSMiddleware
-    from pydantic import BaseModel, Field
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
+    from pydantic import BaseModel, Field, StrictBool, ValidationError
+    from starlette.concurrency import run_in_threadpool
 
     _FASTAPI_AVAILABLE = True
 
     class PlanRequest(BaseModel):
-        text: str = Field(..., description="Plain script text, .srt, or .vtt content")
+        text: str = Field(..., max_length=MAX_TEXT_CHARS, description="Plain script text, .srt, or .vtt content")
         source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
         format: str = Field(default="auto", description="'auto', 'srt', 'vtt', or 'text'")
         fps: int = Field(default=30, ge=1, le=120)
         wpm: int = Field(default=130, ge=30, le=320)
-        prefer_neural: bool = Field(default=True)
-        allow_non_commercial: bool | None = Field(default=None)
+        prefer_neural: StrictBool = Field(default=True)
+        allow_non_commercial: StrictBool | None = Field(default=None)
 
     class TranslateRequest(BaseModel):
-        text: str = Field(..., description="Plain script text, .srt, or .vtt content")
+        text: str = Field(..., max_length=MAX_TEXT_CHARS, description="Plain script text, .srt, or .vtt content")
         source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
         format: str = Field(default="auto", description="'auto', 'srt', 'vtt', or 'text'")
         wpm: int = Field(default=130, ge=30, le=320)
-        prefer_neural: bool = Field(default=True)
-        allow_non_commercial: bool | None = Field(default=None)
+        prefer_neural: StrictBool = Field(default=True)
+        allow_non_commercial: StrictBool | None = Field(default=None)
 
     class StreamChunkRequest(BaseModel):
-        session_id: str = Field(..., min_length=1, max_length=128, description="Isolated stream session identifier")
-        text: str = Field(default="", description="Partial or rolling caption text chunk")
+        session_id: str = Field(..., min_length=1, max_length=128, description="Server-issued stream session capability")
+        text: str = Field(default="", max_length=MAX_STREAM_CHARS, description="Partial or rolling caption text chunk")
         timestamp_sec: float | None = Field(default=None, ge=0.0, description="Optional stream timestamp in seconds")
-        flush: bool = Field(default=False, description="Force-flush any buffered clause after ingesting text")
-        reset: bool = Field(default=False, description="Clear session buffer and overlap history before processing")
+        flush: StrictBool = Field(default=False, description="Force-flush any buffered clause after ingesting text")
+        reset: StrictBool = Field(default=False, description="Clear session buffer and overlap history before processing")
         source_lang: str | None = Field(default="auto", description="Flores-200 tag, alias, or 'auto'")
         wpm: int = Field(default=130, ge=30, le=320)
         max_buffer_sec: float = Field(default=4.0, gt=0.0, le=60.0)
         max_words: int = Field(default=16, ge=2, le=80)
-        prefer_neural: bool = Field(default=True)
-        allow_non_commercial: bool | None = Field(default=None)
+        prefer_neural: StrictBool = Field(default=True)
+        allow_non_commercial: StrictBool | None = Field(default=None)
 except ImportError:
     _FASTAPI_AVAILABLE = False
 
@@ -78,6 +90,7 @@ def create_app(
     *,
     lexicon_manifest: str | Path | None = None,
     allow_non_commercial: bool = False,
+    allowed_origins: list[str] | None = None,
 ) -> Any:
     """Create and configure the FastAPI app for local/server caption planning."""
     _require_fastapi()
@@ -86,7 +99,24 @@ def create_app(
         manifest_path=lexicon_manifest,
         allow_non_commercial=allow_non_commercial,
     )
-    stream_sessions = StreamingSessionManager(max_sessions=256)
+    stream_sessions = IssuedStreamSessions(max_sessions=256)
+    work_slots = threading.BoundedSemaphore(2)
+    origins = configured_origins(allowed_origins or [])
+    hosts = configured_hosts(origins)
+
+    @contextmanager
+    def _job():
+        if not work_slots.acquire(blocking=False):
+            raise SessionError("Server is busy; retry later.", status_code=429, code="capacity")
+        try:
+            yield
+        finally:
+            work_slots.release()
+
+    def _stream_error(exc: SessionError) -> HTTPException:
+        # Avoid exposing tokens or captions in HTTP validation messages.
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+
 
     def _resolve_lexicon(req_allow_nc: bool | None) -> Lexicon:
         effective = lexicon.allow_non_commercial if req_allow_nc is None else req_allow_nc
@@ -107,21 +137,22 @@ def create_app(
 
     api.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:4173",
-            "http://127.0.0.1:4173",
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-        ],
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
     )
+    # The outer guard also covers WebSockets (CORS middleware does not).
+    api.add_middleware(LocalRequestGuard, origins=origins, hosts=hosts)
+
+    @api.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        # Pydantic's default details can echo submitted captions and session tokens.
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Invalid request fields or input too long. Check the API limits and schema."},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.get("/api/health")
     def health() -> dict[str, Any]:
@@ -132,6 +163,7 @@ def create_app(
             "lexicon_entries": summary["total_entries"],
             "local_lexicon_entries": summary["local_count"],
             "loaded_local_lexicon_entries": summary["loaded_local_count"],
+            "runtime_consent_mode": summary["runtime_consent_mode"],
             "translation_neural_available": is_neural_translation_available(),
         }
 
@@ -150,7 +182,11 @@ def create_app(
 
     @api.get("/api/lexicon/{gloss}")
     def get_lexicon_entry(gloss: str) -> dict[str, Any]:
-        entry = lexicon.get_entry(gloss)
+        try:
+            with _job():
+                entry = lexicon.get_entry(gloss)
+        except SessionError as exc:
+            raise _stream_error(exc) from exc
         if entry is None:
             raise HTTPException(
                 status_code=404,
@@ -163,51 +199,57 @@ def create_app(
     @api.post("/api/translate")
     def translate_only(payload: TranslateRequest) -> dict[str, Any]:
         try:
-            active_lex = _resolve_lexicon(payload.allow_non_commercial)
-            _resolved_fmt, raw_cues = parse_subtitles(payload.text, fmt=payload.format, wpm=payload.wpm)
-            tr = translate_texts(
-                [cue.text for cue in raw_cues],
-                source_lang=payload.source_lang,
-                prefer_neural=payload.prefer_neural,
-            )
-            warnings: list[str] = list(tr.warnings)
-            cues: list[Cue] = []
-            for index, (raw_cue, eng_text) in enumerate(zip(raw_cues, tr.translations)):
-                available = tr.can_gloss(index)
-                gloss_res = gloss_for_translation(
-                    eng_text,
-                    available=available,
-                    start_sec=raw_cue.start_sec,
-                    end_sec=raw_cue.end_sec,
-                    lexicon=active_lex,
+            with _job():
+                active_lex = _resolve_lexicon(payload.allow_non_commercial)
+                _resolved_fmt, raw_cues = parse_subtitles(payload.text, fmt=payload.format, wpm=payload.wpm)
+                check_cue_budget(raw_cues)
+                tr = translate_texts(
+                    [cue.text for cue in raw_cues],
+                    source_lang=payload.source_lang,
+                    prefer_neural=payload.prefer_neural,
                 )
-                cue = Cue(
-                    id=f"cue-{raw_cue.index:04d}",
-                    index=raw_cue.index,
-                    start_sec=raw_cue.start_sec,
-                    end_sec=raw_cue.end_sec,
-                    source_text=raw_cue.text,
-                    english_text=eng_text if available else "",
-                    gloss_tokens=gloss_res.tokens,
-                    nmm_markers=gloss_res.nmm_markers,
-                )
-                cue.validate()
-                cues.append(cue)
+                warnings: list[str] = list(tr.warnings)
+                cues: list[Cue] = []
+                for index, (raw_cue, eng_text) in enumerate(zip(raw_cues, tr.translations)):
+                    available = tr.can_gloss(index)
+                    gloss_res = gloss_for_translation(
+                        eng_text,
+                        available=available,
+                        start_sec=raw_cue.start_sec,
+                        end_sec=raw_cue.end_sec,
+                        lexicon=active_lex,
+                    )
+                    cue = Cue(
+                        id=f"cue-{raw_cue.index:04d}",
+                        index=raw_cue.index,
+                        start_sec=raw_cue.start_sec,
+                        end_sec=raw_cue.end_sec,
+                        source_text=raw_cue.text,
+                        english_text=eng_text if available else "",
+                        gloss_tokens=gloss_res.tokens,
+                        nmm_markers=gloss_res.nmm_markers,
+                    )
+                    cue.validate()
+                    cues.append(cue)
 
-            warnings.extend(active_lex.warnings)
-            warnings.extend(pose_preview_warnings([token for cue in cues for token in cue.gloss_tokens]))
-            warnings = list(dict.fromkeys(warnings))
-            duration_sec = round(max((cue.end_sec for cue in cues), default=0.0), 4)
-            return {
-                "version": SCHEMA_VERSION,
-                "source_language": tr.source_language,
-                "source_language_label": tr.source_language_label,
-                "detector_backend": tr.detector_backend,
-                "translation_backend": tr.translation_backend,
-                "duration_sec": duration_sec,
-                "cues": [cue.to_dict() for cue in cues],
-                "warnings": warnings,
-            }
+                warnings.extend(active_lex.warnings)
+                warnings.extend(pose_preview_warnings([token for cue in cues for token in cue.gloss_tokens]))
+                warnings = list(dict.fromkeys(warnings))
+                duration_sec = round(max((cue.end_sec for cue in cues), default=0.0), 4)
+                return {
+                    "version": SCHEMA_VERSION,
+                    "source_language": tr.source_language,
+                    "source_language_label": tr.source_language_label,
+                    "detector_backend": tr.detector_backend,
+                    "translation_backend": tr.translation_backend,
+                    "duration_sec": duration_sec,
+                    "cues": [cue.to_dict() for cue in cues],
+                    "warnings": warnings,
+                }
+        except RequestLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except SessionError as exc:
+            raise _stream_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -224,45 +266,44 @@ def create_app(
         max_words: int,
         prefer_neural: bool,
         allow_non_commercial_req: bool | None,
+        origin: str | None,
     ) -> dict[str, Any]:
         normalized_lang = normalize_language_tag(source_lang)
-        active_lex = _resolve_lexicon(allow_non_commercial_req)
-        buf = stream_sessions.get_or_create(
-            session_id,
-            source_lang=normalized_lang if normalized_lang is not None else "auto",
-            wpm=wpm,
-            max_buffer_sec=max_buffer_sec,
-            max_words=max_words,
-            prefer_neural=prefer_neural,
-            lexicon=active_lex,
-        )
-        if reset:
-            buf.reset()
-            if not text.strip() and not flush:
+        with stream_sessions.lease(session_id, origin=origin) as buf, _job():
+            active_lex = _resolve_lexicon(allow_non_commercial_req)
+            buf.source_lang = normalized_lang if normalized_lang is not None else "auto"
+            buf.wpm = wpm
+            buf.max_buffer_sec = max_buffer_sec
+            buf.max_words = max_words
+            buf.prefer_neural = prefer_neural
+            buf.lexicon = active_lex
+            if reset:
+                buf.reset()
+                if not text.strip() and not flush:
+                    return {
+                        "session_id": session_id,
+                        "flushed": False,
+                        "emitted": [],
+                        "pending_text": "",
+                        "pending_word_count": 0,
+                        "deduplicated_words": 0,
+                        "buffer_age_sec": 0.0,
+                    }
+
+            update = buf.push(text, timestamp=timestamp_sec)
+            if flush:
+                flush_update = buf.flush(timestamp=timestamp_sec)
+                merged = list(update.emitted) + list(flush_update.emitted)
                 return {
                     "session_id": session_id,
-                    "flushed": False,
-                    "emitted": [],
-                    "pending_text": "",
-                    "pending_word_count": 0,
-                    "deduplicated_words": 0,
-                    "buffer_age_sec": 0.0,
+                    "flushed": bool(merged),
+                    "emitted": [clause.to_dict() for clause in merged],
+                    "pending_text": flush_update.pending_text,
+                    "pending_word_count": flush_update.pending_word_count,
+                    "deduplicated_words": update.deduplicated_words,
+                    "buffer_age_sec": flush_update.buffer_age_sec,
                 }
-
-        update = buf.push(text, timestamp=timestamp_sec)
-        if flush:
-            flush_update = buf.flush(timestamp=timestamp_sec)
-            merged = list(update.emitted) + list(flush_update.emitted)
-            return {
-                "session_id": session_id,
-                "flushed": bool(merged),
-                "emitted": [clause.to_dict() for clause in merged],
-                "pending_text": flush_update.pending_text,
-                "pending_word_count": flush_update.pending_word_count,
-                "deduplicated_words": update.deduplicated_words,
-                "buffer_age_sec": flush_update.buffer_age_sec,
-            }
-        return update.to_dict()
+            return update.to_dict()
 
     @api.get("/api/streaming/capabilities")
     def streaming_capabilities() -> dict[str, Any]:
@@ -272,137 +313,122 @@ def create_app(
         caps["l4_budget_p95_ms"] = L4_BUDGET_P95_MS
         return caps
 
-    @api.post("/api/stream-chunk")
-    def stream_chunk(payload: StreamChunkRequest) -> dict[str, Any]:
+    @api.post("/api/stream-session", status_code=201)
+    def create_stream_session(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         try:
-            return _process_stream_chunk(
-                session_id=payload.session_id,
-                text=payload.text,
-                timestamp_sec=payload.timestamp_sec,
-                flush=payload.flush,
-                reset=payload.reset,
-                source_lang=payload.source_lang,
-                wpm=payload.wpm,
-                max_buffer_sec=payload.max_buffer_sec,
-                max_words=payload.max_words,
-                prefer_neural=payload.prefer_neural,
-                allow_non_commercial_req=payload.allow_non_commercial,
-            )
+            token = stream_sessions.create(origin=request.headers.get("origin"))
+        except SessionError as exc:
+            raise _stream_error(exc) from exc
+        return {"session_id": token, "idle_timeout_sec": stream_sessions.ttl_sec}
+
+    def _handle_stream_payload(payload: StreamChunkRequest, origin: str | None) -> dict[str, Any]:
+        return _process_stream_chunk(
+            session_id=payload.session_id,
+            text=payload.text,
+            timestamp_sec=payload.timestamp_sec,
+            flush=payload.flush,
+            reset=payload.reset,
+            source_lang=payload.source_lang,
+            wpm=payload.wpm,
+            max_buffer_sec=payload.max_buffer_sec,
+            max_words=payload.max_words,
+            prefer_neural=payload.prefer_neural,
+            allow_non_commercial_req=payload.allow_non_commercial,
+            origin=origin,
+        )
+
+    @api.post("/api/stream-chunk")
+    def stream_chunk(payload: StreamChunkRequest, request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return _handle_stream_payload(payload, request.headers.get("origin"))
+        except SessionError as exc:
+            raise _stream_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.websocket("/api/ws/stream")
     async def stream_websocket(websocket: WebSocket) -> None:
         await websocket.accept()
+        origin = websocket.headers.get("origin")
+        bound_token: str | None = None
         try:
             while True:
-                asr_available = bool(get_asr_capabilities()["asr_available"])
-                t0 = time.perf_counter()
                 try:
-                    raw_msg = await websocket.receive_json()
+                    received = await asyncio.wait_for(websocket.receive(), timeout=WS_IDLE_TIMEOUT_SEC)
+                except TimeoutError:
+                    await websocket.close(code=1000, reason="Idle timeout; reconnect with your session token.")
+                    return
+                if received["type"] == "websocket.disconnect":
+                    return
+                raw_text = received.get("text")
+                if not isinstance(raw_text, str):
+                    await websocket.close(code=1003, reason="Only JSON text is supported.")
+                    return
+                if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                    await websocket.close(code=1009, reason="Message too large.")
+                    return
+                # Measure processing time only after the client message arrives.
+                t0 = time.perf_counter()
+                asr_available = bool(get_asr_capabilities()["asr_available"])
+                try:
+                    raw_msg = json.loads(raw_text)
                     if not isinstance(raw_msg, dict):
                         raise ValueError("WebSocket message must be a JSON object.")
-
-                    raw_session_id = raw_msg.get("session_id")
-                    if raw_session_id is None:
-                        session_id = "ws-default"
-                    elif isinstance(raw_session_id, str):
-                        session_id = raw_session_id.strip()
-                    else:
-                        raise ValueError("session_id must be a string.")
-                    if not session_id or len(session_id) > 128:
-                        raise ValueError("session_id must be 1..128 characters.")
-
-                    raw_text = raw_msg.get("text", "")
-                    if raw_text is None:
-                        text = ""
-                    elif isinstance(raw_text, str):
-                        text = raw_text
-                    else:
-                        raise ValueError("text must be a string.")
-
-                    raw_ts = raw_msg.get("timestamp_sec", None)
-                    if raw_ts is None:
-                        timestamp_sec: float | None = None
-                    elif isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
-                        raise ValueError("timestamp_sec must be a non-negative number.")
-                    else:
-                        timestamp_sec = float(raw_ts)
-                        if not math.isfinite(timestamp_sec) or timestamp_sec < 0.0:
-                            raise ValueError("timestamp_sec must be finite and >= 0.")
-
-                    flush = bool(raw_msg.get("flush", False))
-                    reset = bool(raw_msg.get("reset", False))
-
-                    raw_lang = raw_msg.get("source_lang", "auto")
-                    if raw_lang is not None and not isinstance(raw_lang, str):
-                        raise ValueError("source_lang must be a string or null.")
-
-                    raw_wpm = raw_msg.get("wpm", 130)
-                    if isinstance(raw_wpm, bool) or not isinstance(raw_wpm, int) or not (30 <= raw_wpm <= 320):
-                        raise ValueError("wpm must be an integer in [30, 320].")
-
-                    raw_max_buf = raw_msg.get("max_buffer_sec", L4_DEFAULT_MAX_BUFFER_SEC)
-                    if isinstance(raw_max_buf, bool) or not isinstance(raw_max_buf, (int, float)):
-                        raise ValueError("max_buffer_sec must be a number in (0, 60].")
-                    max_buffer_sec = float(raw_max_buf)
-                    if not math.isfinite(max_buffer_sec) or not (0.0 < max_buffer_sec <= 60.0):
-                        raise ValueError("max_buffer_sec must be in (0, 60].")
-
-                    raw_max_words = raw_msg.get("max_words", L4_DEFAULT_MAX_WORDS)
-                    if (
-                        isinstance(raw_max_words, bool)
-                        or not isinstance(raw_max_words, int)
-                        or not (2 <= raw_max_words <= 80)
-                    ):
-                        raise ValueError("max_words must be an integer in [2, 80].")
-
-                    prefer_neural = bool(raw_msg.get("prefer_neural", True))
-                    raw_allow_nc = raw_msg.get("allow_non_commercial", None)
-                    if raw_allow_nc is not None and not isinstance(raw_allow_nc, bool):
-                        raise ValueError("allow_non_commercial must be a boolean or null.")
-
-                    result = _process_stream_chunk(
-                        session_id=session_id,
-                        text=text,
-                        timestamp_sec=timestamp_sec,
-                        flush=flush,
-                        reset=reset,
-                        source_lang=raw_lang,
-                        wpm=raw_wpm,
-                        max_buffer_sec=max_buffer_sec,
-                        max_words=raw_max_words,
-                        prefer_neural=prefer_neural,
-                        allow_non_commercial_req=raw_allow_nc,
-                    )
+                    supplied = raw_msg.get("session_id")
+                    if supplied is not None and (not isinstance(supplied, str) or not supplied):
+                        raise ValueError("session_id must be a non-empty server-issued token.")
+                    if bound_token is not None and supplied is not None and supplied != bound_token:
+                        raise SessionError("A WebSocket cannot switch sessions; reconnect separately.",
+                                           status_code=403, code="session_switch")
+                    # Validate before allocating an implicit new connection session.
+                    candidate = supplied or bound_token
+                    payload = StreamChunkRequest(**{**raw_msg, "session_id": candidate or "new"})
+                    if candidate is None:
+                        candidate = stream_sessions.create(origin=origin)
+                        payload.session_id = candidate
+                    result = await run_in_threadpool(_handle_stream_payload, payload, origin)
+                    bound_token = candidate
                     result["processing_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
                     result["asr_available"] = asr_available
                     await websocket.send_json(result)
-                except (ValueError, TypeError) as exc:
-                    await websocket.send_json(
-                        {
-                            "error": str(exc),
-                            "processing_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-                            "asr_available": asr_available,
-                        }
-                    )
+                except (SessionError, ValidationError, ValueError, TypeError) as exc:
+                    if isinstance(exc, ValidationError):
+                        message, code = "Invalid stream message fields or chunk too long.", "invalid_request"
+                    elif isinstance(exc, SessionError):
+                        message, code = str(exc), exc.code
+                    else:
+                        message, code = str(exc), "invalid_request"
+                    await websocket.send_json({
+                        "error": message,
+                        "error_code": code,
+                        "processing_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        "asr_available": asr_available,
+                    })
         except WebSocketDisconnect:
             return
 
     @api.post("/api/plan")
     def create_plan(payload: PlanRequest) -> dict[str, Any]:
         try:
-            active_lex = _resolve_lexicon(payload.allow_non_commercial)
-            plan = build_plan(
-                payload.text,
-                source_lang=payload.source_lang,
-                fmt=payload.format,
-                fps=payload.fps,
-                wpm=payload.wpm,
-                lexicon=active_lex,
-                prefer_neural=payload.prefer_neural,
-            )
-            return plan.to_dict()
+            with _job():
+                active_lex = _resolve_lexicon(payload.allow_non_commercial)
+                plan = build_plan(
+                    payload.text,
+                    source_lang=payload.source_lang,
+                    fmt=payload.format,
+                    fps=payload.fps,
+                    wpm=payload.wpm,
+                    lexicon=active_lex,
+                    prefer_neural=payload.prefer_neural,
+                    enforce_service_limits=True,
+                )
+                return plan.to_dict()
+        except RequestLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except SessionError as exc:
+            raise _stream_error(exc) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -410,33 +436,29 @@ def create_app(
     async def upload_subtitles(
         file: UploadFile = File(...),
         source_lang: str = Form("auto"),
-        fps: int = Form(30),
-        wpm: int = Form(130),
+        fps: int = Form(30, ge=1, le=120),
+        wpm: int = Form(130, ge=30, le=320),
         prefer_neural: bool = Form(True),
         allow_non_commercial_form: bool = Form(allow_non_commercial, alias="allow_non_commercial"),
     ) -> dict[str, Any]:
-        raw_bytes = await file.read()
+        try:
+            raw_bytes = await file.read(MAX_BODY_BYTES + 1)
+            filename = file.filename or ""
+        finally:
+            await file.close()
+        if len(raw_bytes) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded subtitle file too large.")
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise HTTPException(status_code=400, detail="Uploaded file must be UTF-8 encoded text.") from exc
-
-        suffix = Path(file.filename or "").suffix.lower().lstrip(".")
+        if len(text) > MAX_TEXT_CHARS:
+            raise HTTPException(status_code=413, detail="Subtitle text too long; split the clip.")
+        suffix = Path(filename).suffix.lower().lstrip(".")
         fmt = suffix if suffix in {"srt", "vtt"} else "auto"
-        try:
-            active_lex = _resolve_lexicon(allow_non_commercial_form)
-            plan = build_plan(
-                text,
-                source_lang=source_lang,
-                fmt=fmt,
-                fps=fps,
-                wpm=wpm,
-                lexicon=active_lex,
-                prefer_neural=prefer_neural,
-            )
-            return plan.to_dict()
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        payload = PlanRequest(text=text, source_lang=source_lang, format=fmt, fps=fps, wpm=wpm,
+                              prefer_neural=prefer_neural, allow_non_commercial=allow_non_commercial_form)
+        return await run_in_threadpool(create_plan, payload)
 
     return api
 

@@ -373,16 +373,18 @@ def test_upgraded_api_endpoints_if_fastapi_installed() -> None:
     assert [t["gloss"] for t in tr_body["cues"][1]["gloss_tokens"]] == ["YOUR", "NAME", "WHAT"]
 
     # POST /api/stream-chunk with per-session isolation and rolling overlap dedup
+    ext_a = client.post("/api/stream-session").json()["session_id"]
+    ext_b = client.post("/api/stream-session").json()["session_id"]
     s1 = client.post(
         "/api/stream-chunk",
-        json={"session_id": "ext-a", "text": "I am going", "timestamp_sec": 0.0, "prefer_neural": False},
+        json={"session_id": ext_a, "text": "I am going", "timestamp_sec": 0.0, "prefer_neural": False},
     )
     assert s1.status_code == 200
     assert s1.json()["flushed"] is False
 
     s_other = client.post(
         "/api/stream-chunk",
-        json={"session_id": "ext-b", "text": "Thank you!", "timestamp_sec": 0.2, "prefer_neural": False},
+        json={"session_id": ext_b, "text": "Thank you!", "timestamp_sec": 0.2, "prefer_neural": False},
     )
     assert s_other.status_code == 200
     assert s_other.json()["flushed"] is True
@@ -390,7 +392,7 @@ def test_upgraded_api_endpoints_if_fastapi_installed() -> None:
 
     s2 = client.post(
         "/api/stream-chunk",
-        json={"session_id": "ext-a", "text": "am going to school tomorrow.", "timestamp_sec": 0.9, "prefer_neural": False},
+        json={"session_id": ext_a, "text": "am going to school tomorrow.", "timestamp_sec": 0.9, "prefer_neural": False},
     )
     assert s2.status_code == 200
     body2 = s2.json()
@@ -400,6 +402,6 @@ def test_upgraded_api_endpoints_if_fastapi_installed() -> None:
 
     s_bad = client.post(
         "/api/stream-chunk",
-        json={"session_id": "ext-a", "text": "hi", "source_lang": "xx_Invalid"},
+        json={"session_id": ext_a, "text": "hi", "source_lang": "xx_Invalid"},
     )
     assert s_bad.status_code == 400

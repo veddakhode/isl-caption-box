@@ -20,15 +20,17 @@ Then open:
 
 Baseline mode (`INSTALL_INDIC=0`) uses offline Unicode script detection across all 22 scheduled Indian languages plus the procedural baseline (and any CC BY 4.0 `manifest.json` + `.pose` files placed in `data/lexicon/`). No Hugging Face token is required.
 
-Override the published web port with `WEB_PORT`:
+Both services publish loopback-only by default. Do not change this to a public bind without separate account authentication and a security/privacy review. Override the published web port with `WEB_PORT`:
 
 ```bash
 WEB_PORT=3000 docker compose -f deploy/docker-compose.yml up --build
 ```
 
+For non-default ports/origins, define exact `ISL_ALLOWED_ORIGINS` (e.g. `http://localhost:9090`) and, if needed, exact `ISL_ALLOWED_HOSTS`. The browser uses same-origin session/WS endpoints. Do not enable broad wildcards. For a Chrome extension, configure its installed exact extension origin if required. See [local streaming isolation and limits](../docs/LEVEL4_STREAMING.md).
+
 ## Optional Full ML Translation (`INSTALL_INDIC=1`)
 
-To include IndicTrans2 + IndicLID dependencies (`packages/pipeline[api,indic]`):
+To include IndicTrans2 + IndicLID dependencies (`packages/pipeline[api,indic,pose]`):
 
 1. Accept the MIT access gate on Hugging Face for `ai4bharat/indictrans2-indic-en-dist-200M`.
 2. Export `HF_TOKEN` in your shell (or place it in an untracked `.env` file — never commit secrets to Git):
@@ -45,7 +47,8 @@ Downloaded model weights are cached in the persistent `hf-cache` Docker volume. 
 `data/lexicon/` is mounted read-only at `/app/data/lexicon`. The pipeline service starts with `--lexicon /app/data/lexicon/manifest.json`:
 
 - If `manifest.json` is absent, the API cleanly logs a warning and uses the built-in procedural baseline.
-- Drop CC BY 4.0 extracted assets and `manifest.json` into `data/lexicon/` and restart `pipeline` to serve real captures.
+- Drop reviewed CC BY 4.0 captures and `manifest.json` into `data/lexicon/` and restart `pipeline`. For explicit consented/custom records, provide the operator's real consent ledger using a private read-only mount plus `ISL_CONSENT_LEDGER`; strict mode also blocks legacy captures without a known signer/version. Do not bake private consent records into an image or commit them.
+- The Docker image does not yet bundle the default VRM avatar (embedded license metadata requires resolution). The built-in signer can preview motion. Real VRM, native validation and production rights remain separate release gates.
 
 ## RAM & Disk Guide
 

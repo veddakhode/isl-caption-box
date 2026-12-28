@@ -61,7 +61,7 @@ export interface UseLiveStreamResult {
   stopMic: () => void;
 }
 
-const DEFAULT_API_BASE_URL = 'http://127.0.0.1:8000';
+const DEFAULT_API_BASE_URL = '/';
 const DEFAULT_SOURCE_LANG = 'auto';
 const DEFAULT_MAX_BUFFER_SEC = 2.0;
 const DEFAULT_MAX_WORDS = 16;
@@ -309,7 +309,7 @@ export function isStreamUpdate(value: unknown): value is StreamUpdate {
 
 type ParsedWsPayload =
   | { kind: 'update'; update: StreamUpdate }
-  | { kind: 'error'; message: string }
+  | { kind: 'error'; message: string; code?: string }
   | { kind: 'control' }
   | { kind: 'invalid'; message: string };
 
@@ -331,7 +331,7 @@ function parseWsPayload(raw: unknown): ParsedWsPayload {
           : typeof raw.message === 'string'
             ? raw.message
             : 'Streaming server returned an error.';
-    return { kind: 'error', message: errText };
+    return { kind: 'error', message: errText, code: typeof raw.error_code === 'string' ? raw.error_code : undefined };
   }
   if (msgType === 'pong' || msgType === 'ready' || msgType === 'connected') {
     return { kind: 'control' };
@@ -343,7 +343,7 @@ function parseWsPayload(raw: unknown): ParsedWsPayload {
     return { kind: 'update', update: raw.data };
   }
   if (typeof raw.error === 'string' && raw.error.trim()) {
-    return { kind: 'error', message: raw.error };
+    return { kind: 'error', message: raw.error, code: typeof raw.error_code === 'string' ? raw.error_code : undefined };
   }
   if (typeof raw.detail === 'string' && raw.detail.trim()) {
     return { kind: 'error', message: raw.detail };
@@ -351,17 +351,10 @@ function parseWsPayload(raw: unknown): ParsedWsPayload {
   return { kind: 'invalid', message: 'Received incompatible StreamUpdate payload over WebSocket.' };
 }
 
-function createSessionId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `web-${crypto.randomUUID()}`;
-  }
-  return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-export function resolveStreamEndpoints(apiBaseUrl?: string): { wsUrl: string; httpUrl: string } {
+export function resolveStreamEndpoints(apiBaseUrl?: string): { wsUrl: string; httpUrl: string; sessionUrl: string } {
   const raw = (apiBaseUrl ?? DEFAULT_API_BASE_URL).trim() || DEFAULT_API_BASE_URL;
   const fallbackOrigin =
-    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : DEFAULT_API_BASE_URL;
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://127.0.0.1:8000';
 
   try {
     const parsed = new URL(raw, fallbackOrigin);
@@ -370,17 +363,19 @@ export function resolveStreamEndpoints(apiBaseUrl?: string): { wsUrl: string; ht
     const httpProtocol = isSecure ? 'https:' : 'http:';
 
     let basePath = parsed.pathname.replace(/\/+$/, '');
-    basePath = basePath.replace(/\/api\/(ws\/stream|stream-chunk)$/, '');
+    basePath = basePath.replace(/\/api\/(ws\/stream|stream-chunk|stream-session)$/, '');
     basePath = basePath.replace(/\/api$/, '');
 
     return {
       wsUrl: `${wsProtocol}//${parsed.host}${basePath}/api/ws/stream`,
       httpUrl: `${httpProtocol}//${parsed.host}${basePath}/api/stream-chunk`,
+      sessionUrl: `${httpProtocol}//${parsed.host}${basePath}/api/stream-session`,
     };
   } catch {
     return {
       wsUrl: 'ws://127.0.0.1:8000/api/ws/stream',
       httpUrl: 'http://127.0.0.1:8000/api/stream-chunk',
+      sessionUrl: 'http://127.0.0.1:8000/api/stream-session',
     };
   }
 }
@@ -420,8 +415,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
   const speechSupported = useMemo(() => getSpeechRecognitionCtor() !== null, []);
   const endpoints = useMemo(() => resolveStreamEndpoints(apiBaseUrl), [apiBaseUrl]);
-  const generatedSessionIdRef = useRef<string>(createSessionId());
-  const sessionId = providedSessionId?.trim() || generatedSessionIdRef.current;
+  // Reconnect uses a server-issued bearer capability, never a client-chosen name.
+  // Keep it in memory only (not localStorage, console logs or URLs).
+  const sessionTokenRef = useRef<string | null>(providedSessionId?.trim() || null);
+  const sessionAudienceRef = useRef(endpoints.sessionUrl);
+  const sessionRequestRef = useRef<Promise<string | null> | null>(null);
+  const operationQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const [status, setStatus] = useState<LiveStreamStatus>('idle');
   const [isListening, setIsListening] = useState<boolean>(false);
@@ -438,7 +437,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const wsTimerRef = useRef<number | null>(null);
   const connectSeqRef = useRef<number>(0);
   const intentionalCloseRef = useRef<boolean>(false);
-  const pendingWsTimingsRef = useRef<number[]>([]);
+  const pendingWsTimingsRef = useRef<Array<{ sentAt: number; epoch: number }>>([]);
   const activeAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const streamOriginMsRef = useRef<number>(performance.now());
   const sessionEpochRef = useRef<number>(0);
@@ -448,7 +447,6 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
   const configRef = useRef({
     endpoints,
-    sessionId,
     sourceLang,
     maxBufferSec,
     maxWords,
@@ -460,7 +458,6 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   });
   configRef.current = {
     endpoints,
-    sessionId,
     sourceLang,
     maxBufferSec,
     maxWords,
@@ -514,7 +511,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   }, []);
 
   const applyStreamUpdate = useCallback((update: StreamUpdate, latencyMs: number | null) => {
-    if (unmountedRef.current) return;
+    if (unmountedRef.current || update.session_id !== sessionTokenRef.current) return;
     setServerPendingText(update.pending_text);
     if (latencyMs !== null && Number.isFinite(latencyMs)) {
       setLastLatencyMs(Math.max(0, Math.round(latencyMs)));
@@ -531,12 +528,85 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
     }
   }, []);
 
+  const ensureSession = useCallback(async (): Promise<string | null> => {
+    const cfg = configRef.current;
+    if (sessionAudienceRef.current !== cfg.endpoints.sessionUrl) {
+      // Never forward an issued bearer capability to a different API endpoint.
+      sessionTokenRef.current = null;
+      sessionAudienceRef.current = cfg.endpoints.sessionUrl;
+      serverSessionActiveRef.current = false;
+      closeSocketOnly();
+      setServerPendingText('');
+      setEmittedClauses([]);
+    }
+    if (sessionTokenRef.current) return sessionTokenRef.current;
+    if (sessionRequestRef.current) return sessionRequestRef.current;
+    const epoch = sessionEpochRef.current;
+    const request = (async () => {
+      const controller = new AbortController();
+      activeAbortControllersRef.current.add(controller);
+      const timer = window.setTimeout(() => controller.abort(), cfg.httpTimeoutMs);
+      try {
+        const response = await fetch(cfg.endpoints.sessionUrl, { method: 'POST', signal: controller.signal });
+        const data: unknown = await response.json().catch(() => null);
+        if (unmountedRef.current || epoch !== sessionEpochRef.current ||
+            cfg.endpoints.sessionUrl !== configRef.current.endpoints.sessionUrl) return null;
+        if (!response.ok || !isPlainRecord(data) || typeof data.session_id !== 'string' ||
+            !/^[A-Za-z0-9_-]{43}$/.test(data.session_id)) {
+          setError('Could not create a private stream session. Use a matching Pipeline API version.');
+          setStatusSync('error');
+          return null;
+        }
+        sessionTokenRef.current = data.session_id;
+        serverSessionActiveRef.current = true;
+        return data.session_id;
+      } catch {
+        if (!unmountedRef.current && epoch === sessionEpochRef.current) {
+          setStatusSync('error');
+          setError('Could not establish a private stream session. Check the local Pipeline API.');
+        }
+        return null;
+      } finally {
+        activeAbortControllersRef.current.delete(controller);
+        window.clearTimeout(timer);
+      }
+    })();
+    sessionRequestRef.current = request;
+    try {
+      return await request;
+    } finally {
+      if (sessionRequestRef.current === request) sessionRequestRef.current = null;
+    }
+  }, [closeSocketOnly, setStatusSync]);
+
+  const clearExpiredSession = useCallback(() => {
+    sessionTokenRef.current = null;
+    serverSessionActiveRef.current = false;
+    streamOriginMsRef.current = performance.now();
+    setServerPendingText('');
+    setInterimText('');
+    setEmittedClauses([]);
+    setLastLatencyMs(null);
+  }, []);
+
+  const enqueueOperation = useCallback((work: () => Promise<void>): Promise<void> => {
+    const epoch = sessionEpochRef.current;
+    const result = operationQueueRef.current.then(async () => {
+      if (!unmountedRef.current && epoch === sessionEpochRef.current) await work();
+    });
+    operationQueueRef.current = result.catch(() => {});
+    return result;
+  }, []);
+
   const buildRequestPayload = useCallback(
     (text: string, flushFlag: boolean, resetFlag: boolean) => {
       const cfg = configRef.current;
+      if (sessionAudienceRef.current !== cfg.endpoints.sessionUrl) {
+        throw new Error('The stream endpoint changed; reconnect before sending captions.');
+      }
       const elapsedSec = Math.max(0, (performance.now() - streamOriginMsRef.current) / 1000);
       return {
-        session_id: cfg.sessionId,
+        session_id: sessionTokenRef.current,
         text,
         timestamp_sec: Number(elapsedSec.toFixed(4)),
         flush: flushFlag,
@@ -572,6 +642,12 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         if (unmountedRef.current || epoch !== sessionEpochRef.current) return;
 
         if (!response.ok) {
+          if (response.status === 404) {
+            clearExpiredSession();
+            setError('Stream session expired. Previous pending captions were cleared; retry the chunk to start a new session.');
+            setStatusSync('error');
+            return;
+          }
           setStatusSync('error');
           setError(extractHttpErrorDetail(rawJson, response.status));
           return;
@@ -604,16 +680,16 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         activeAbortControllersRef.current.delete(controller);
       }
     },
-    [applyStreamUpdate, buildRequestPayload, setStatusSync],
+    [applyStreamUpdate, buildRequestPayload, clearExpiredSession, setStatusSync],
   );
 
   const sendViaWsIfOpen = useCallback(
     (text: string, flushFlag: boolean, resetFlag: boolean): boolean => {
       const sock = wsRef.current;
-      if (!sock || sock.readyState !== WebSocket.OPEN) return false;
+      if (!sock || sock.readyState !== WebSocket.OPEN || !sessionTokenRef.current) return false;
       try {
         const payload = buildRequestPayload(text, flushFlag, resetFlag);
-        pendingWsTimingsRef.current.push(performance.now());
+        pendingWsTimingsRef.current.push({ sentAt: performance.now(), epoch: sessionEpochRef.current });
         if (pendingWsTimingsRef.current.length > 64) {
           pendingWsTimingsRef.current.shift();
         }
@@ -700,13 +776,22 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
 
       const parsed = parseWsPayload(decoded);
       if (parsed.kind === 'control') return;
+      const pending = pendingWsTimingsRef.current.shift();
+      // Ignore old replies following an explicit local reset/disconnect.
+      if (!pending || pending.epoch !== sessionEpochRef.current) return;
       if (parsed.kind === 'error' || parsed.kind === 'invalid') {
-        setError(parsed.message);
+        if (parsed.kind === 'error' && parsed.code === 'session_expired') {
+          clearExpiredSession();
+          closeSocketOnly();
+          setStatusSync('error');
+          setError('Stream session expired. Previous pending captions were cleared; retry the chunk to start a new session.');
+        } else {
+          setError(parsed.message);
+        }
         return;
       }
 
-      const sentAt = pendingWsTimingsRef.current.shift();
-      const latencyMs = typeof sentAt === 'number' ? performance.now() - sentAt : null;
+      const latencyMs = performance.now() - pending.sentAt;
       setError(null);
       applyStreamUpdate(parsed.update, latencyMs);
     };
@@ -735,7 +820,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
         fallbackToHttp('WebSocket disconnected — switched to HTTP POST /api/stream-chunk fallback.');
       }
     };
-  }, [applyStreamUpdate, clearWsTimer, closeSocketOnly, setStatusSync]);
+  }, [applyStreamUpdate, clearExpiredSession, clearWsTimer, closeSocketOnly, setStatusSync]);
 
   const stopMic = useCallback(() => {
     const rec = recognitionRef.current;
@@ -759,6 +844,7 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   const disconnect = useCallback(() => {
     intentionalCloseRef.current = true;
     connectSeqRef.current += 1;
+    sessionEpochRef.current += 1;
     closeSocketOnly();
     abortInFlightHttp();
     if (!unmountedRef.current) {
@@ -768,45 +854,45 @@ export function useLiveStream(options: UseLiveStreamOptions = {}): UseLiveStream
   }, [abortInFlightHttp, closeSocketOnly, setStatusSync]);
 
   const sendChunk = useCallback(
-    async (text: string): Promise<void> => {
+    (text: string): Promise<void> => {
       const cleaned = text.trim();
-      if (!cleaned || unmountedRef.current) return;
-      if (sendViaWsIfOpen(cleaned, false, false)) {
-        return;
-      }
-      await postChunkHttp(cleaned, false, false);
+      if (!cleaned || unmountedRef.current) return Promise.resolve();
+      return enqueueOperation(async () => {
+        if (!await ensureSession()) return;
+        if (sendViaWsIfOpen(cleaned, false, false)) return;
+        await postChunkHttp(cleaned, false, false);
+      });
     },
-    [postChunkHttp, sendViaWsIfOpen],
+    [enqueueOperation, ensureSession, postChunkHttp, sendViaWsIfOpen],
   );
   sendChunkRef.current = sendChunk;
 
-  const flush = useCallback(async (): Promise<void> => {
-    if (unmountedRef.current) return;
-    if (sendViaWsIfOpen('', true, false)) {
-      return;
-    }
+  const flush = useCallback((): Promise<void> => enqueueOperation(async () => {
+    if (!sessionTokenRef.current) return;
+    if (sendViaWsIfOpen('', true, false)) return;
     await postChunkHttp('', true, false);
-  }, [postChunkHttp, sendViaWsIfOpen]);
+  }), [enqueueOperation, postChunkHttp, sendViaWsIfOpen]);
 
   const reset = useCallback(async (): Promise<void> => {
     if (unmountedRef.current) return;
     sessionEpochRef.current += 1;
-    abortInFlightHttp();
     streamOriginMsRef.current = performance.now();
-    pendingWsTimingsRef.current = [];
     setServerPendingText('');
     setInterimText('');
     setEmittedClauses([]);
     setLastLatencyMs(null);
     setError(null);
 
-    if (sendViaWsIfOpen('', false, true)) {
-      return;
-    }
-    if (serverSessionActiveRef.current && statusRef.current !== 'idle') {
-      await postChunkHttp('', false, true);
-    }
-  }, [abortInFlightHttp, postChunkHttp, sendViaWsIfOpen]);
+    // Serialize reset after any already submitted HTTP operation. Unsent prior
+    // operations are invalidated by the epoch above.
+    await enqueueOperation(async () => {
+      if (!sessionTokenRef.current) return;
+      if (sendViaWsIfOpen('', false, true)) return;
+      if (serverSessionActiveRef.current) {
+        await postChunkHttp('', false, true);
+      }
+    });
+  }, [enqueueOperation, postChunkHttp, sendViaWsIfOpen]);
 
   const startMic = useCallback(() => {
     if (unmountedRef.current) return;

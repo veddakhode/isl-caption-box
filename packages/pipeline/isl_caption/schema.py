@@ -321,6 +321,7 @@ class GlossToken:
     end_sec: float
     pose_source: PoseSource = "procedural_baseline"
     nmm: NMMTag = "neutral"
+    pose_origin: Literal["neural_generated"] | None = None
 
     def validate(self) -> None:
         if not isinstance(self.gloss, str) or not self.gloss.strip():
@@ -344,6 +345,10 @@ class GlossToken:
                 f"gloss_token.pose_source must be one of {VALID_POSE_SOURCES}, "
                 f"got {self.pose_source!r}"
             )
+        if self.pose_origin not in (None, "neural_generated"):
+            raise ValueError("Unknown optional pose_origin.")
+        if self.pose_origin == "neural_generated" and self.pose_source != "procedural_baseline":
+            raise ValueError("Generated poses must not be labeled lexicon captures.")
         if self.nmm not in VALID_NMM_TAGS:
             raise ValueError(
                 f"gloss_token.nmm must be one of {VALID_NMM_TAGS}, got {self.nmm!r}"
@@ -351,7 +356,7 @@ class GlossToken:
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
-        return {
+        payload = {
             "gloss": self.gloss,
             "token_type": self.token_type,
             "source_word": self.source_word,
@@ -360,6 +365,9 @@ class GlossToken:
             "pose_source": self.pose_source,
             "nmm": self.nmm,
         }
+        if self.pose_origin is not None:
+            payload["pose_origin"] = self.pose_origin
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GlossToken:
@@ -371,6 +379,7 @@ class GlossToken:
             end_sec=_check_finite_number("gloss_token.end_sec", data["end_sec"]),
             pose_source=data.get("pose_source", "procedural_baseline"),
             nmm=data.get("nmm", "neutral"),
+            pose_origin=data.get("pose_origin"),
         )
         obj.validate()
         return obj
@@ -529,6 +538,19 @@ class CaptionPlan:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CaptionPlan:
+        legacy_neural = any(
+            isinstance(warning, str) and "Frames exported from decoded L3 neural pose sequence" in warning
+            for warning in data.get("warnings", [])
+        )
+        if legacy_neural:
+            # v1.0 legacy exporter used the lexicon enum for generated frames.
+            data = {**data, "cues": [
+                {**cue, "gloss_tokens": [
+                    {**token, "pose_source": "procedural_baseline", "pose_origin": "neural_generated"}
+                    if token.get("pose_source") == "lexicon" else token
+                    for token in cue.get("gloss_tokens", [])
+                ]} for cue in data.get("cues", [])
+            ]}
         obj = cls(
             version=str(data.get("version", "")),
             source_language=str(data["source_language"]),

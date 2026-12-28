@@ -300,6 +300,10 @@ class StreamingClauseBuffer:
 
     def push(self, text: str, *, timestamp: float | None = None) -> StreamUpdate:
         """Ingest a partial or rolling caption chunk and emit any ready clauses."""
+        # Bound a session's retained caption text even when a caller supplies
+        # many tiny timestamped chunks without sentence boundaries.
+        if len(self._pending_text) + len(text) > 8_000:
+            raise ValueError("Pending stream text too large; flush or reset before sending more.")
         ts = self._resolve_timestamp(timestamp)
         delta, dedup_count = self._deduplicate_incoming(text)
 

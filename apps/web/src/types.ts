@@ -93,6 +93,8 @@ export interface GlossToken {
   start_sec: number;
   end_sec: number;
   pose_source: PoseSource;
+  /** Optional additive origin; old plan readers still see an unvalidated preview. */
+  pose_origin?: 'neural_generated';
   nmm: NMMTag;
 }
 

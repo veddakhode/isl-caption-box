@@ -407,6 +407,7 @@ def build_plan(
     lexicon_manifest: str | Path | None = None,
     allow_non_commercial: bool = False,
     prefer_neural: bool = True,
+    enforce_service_limits: bool = False,
 ) -> CaptionPlan:
     """Run the full subtitle -> LID/MT -> ISL gloss -> smoothed 3D pose timeline pipeline."""
     if fps < 1 or fps > 120:
@@ -415,6 +416,9 @@ def build_plan(
         raise ValueError(f"wpm must be positive, got {wpm}")
 
     _resolved_fmt, raw_cues = parse_subtitles(text, fmt=fmt, wpm=wpm)
+    if enforce_service_limits:
+        from .service_limits import check_cue_budget
+        check_cue_budget(raw_cues, fps=fps)
     lex = lexicon if lexicon is not None else Lexicon(
         manifest_path=lexicon_manifest,
         allow_non_commercial=allow_non_commercial,

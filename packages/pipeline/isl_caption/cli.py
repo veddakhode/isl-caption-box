@@ -97,7 +97,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         lexicon_manifest=args.lexicon_manifest,
         allow_non_commercial=args.allow_non_commercial,
     )
-    uvicorn.run(api_app, host=args.host, port=args.port)
+    from .service_limits import MAX_WS_MESSAGE_BYTES
+    if args.host not in {"127.0.0.1", "::1", "localhost"}:
+        print("Warning: non-loopback binding is intended only for an isolated trusted proxy/container. "
+              "The local prototype is not a public authenticated service.", file=sys.stderr)
+    uvicorn.run(api_app, host=args.host, port=args.port, ws_max_size=MAX_WS_MESSAGE_BYTES,
+                ws_max_queue=16, limit_concurrency=32, timeout_keep_alive=5)
     return 0
 
 

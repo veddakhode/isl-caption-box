@@ -42,136 +42,53 @@ Live Mic / Broadcast Audio (16 kHz PCM ring buffer + VAD chunking)
 
 **Target acceptance gates:** single `12–16 GB` VRAM workstation GPU (`16–32 GB` RAM), `RTF < 0.30` per stream, `0` dropped frames over a 30-min soak at `30 fps` (`< 0.5%` at `60 fps`), and `< 40 ms` audio-to-sign sync drift.
 
-## 3. Streaming API JSON Contract
+## 3. Streaming API JSON Contract (local prototype)
 
-> `POST /api/stream-chunk` is already implemented in [`packages/pipeline/isl_caption/api.py`](../packages/pipeline/isl_caption/api.py) using `StreamingSessionManager` and `StreamingClauseBuffer`. The two endpoints below define the Level-4 capability discovery and WebSocket transport contract using the same `StreamChunkRequest`, `StreamUpdate`, and `StreamClause` shapes.
+The HTTP/WS transports share private, server-issued session capabilities. This is local-prototype isolation, not account-level authentication. Keep the service loopback-only; do not expose it publicly or treat an issued token as account authentication.
+
+### Create a private session
+
+Call `POST /api/stream-session` (empty body). The server returns HTTP 201 and:
+
+```json
+{"session_id": "<opaque server-issued token>", "idle_timeout_sec": 900}
+```
+
+The token is a secret capability. Keep it in memory and send it only in JSON request bodies, never query strings, logs, or shared links. An arbitrary client-chosen string cannot create or access a session. Browser-origin binding applies when a session is created with an origin header. Idle sessions expire after 15 minutes; capacity is 256 sessions (least recently used idle sessions can be removed). Explicitly retry or reset if a capability expires; no silent replay. The browser uses the same capability for WS and HTTP fallback.
 
 ### `GET /api/streaming/capabilities`
 
-Returns runtime availability for optional streaming ASR, neural MT, WebSocket transport, and overlay encoder presets without loading model weights.
+Returns current optional ASR/backend availability plus `default_max_buffer_sec`, `default_max_words`, and `l4_budget_p95_ms`. Availability probes and configured budget targets are not measured transcription or glass-to-glass performance.
+
+### `POST /api/stream-chunk` or `WS /api/ws/stream`
+
+Use the same JSON payload on either transport:
 
 ```json
 {
-  "schema_version": "1.0.0",
-  "commercial_safe": true,
-  "transports": {
-    "http_chunk": true,
-    "websocket": true,
-    "websocket_path": "/api/ws/stream"
-  },
-  "clause_buffer_defaults": {
-    "source_lang": "auto",
-    "wpm": 130,
-    "max_buffer_sec": 4.0,
-    "max_words": 16,
-    "min_cue_sec": 0.8,
-    "max_overlap_words": 24
-  },
-  "backends": {
-    "translation_neural_available": false,
-    "indic_conformer_available": false,
-    "faster_whisper_available": false,
-    "asr_models": [
-      {
-        "id": "ai4bharat/indic-conformer-600m-multilingual",
-        "license": "MIT",
-        "installed": false,
-        "recommended_vram_gb": "4-8"
-      },
-      {
-        "id": "faster-whisper",
-        "license": "MIT",
-        "installed": false,
-        "recommended_vram_gb": "1-4"
-      }
-    ]
-  },
-  "overlay_pipe": {
-    "script": "scripts/stream_overlay.mjs",
-    "supported_codecs": ["vp9", "hevc"],
-    "hevc_platform": "darwin"
-  }
-}
-```
-
-### `WS /api/ws/stream`
-
-Bidirectional JSON text frames scoped to a single `session_id` (optionally passed as query param `?session_id=<id>`).
-
-**Client → Server messages:**
-
-```json
-{
-  "type": "chunk",
-  "session_id": "live-001",
-  "text": "Today India launched a new satellite",
+  "session_id": "<opaque server-issued token>",
+  "text": "Hello!",
   "timestamp_sec": 1.25,
   "flush": false,
   "reset": false,
   "source_lang": "auto",
   "wpm": 130,
-  "max_buffer_sec": 4.0,
+  "max_buffer_sec": 2.0,
   "max_words": 16,
   "prefer_neural": true,
   "allow_non_commercial": null
 }
 ```
 
-Supported `type` values: `"chunk"` (append rolling text and emit ready clauses), `"flush"` (force-emit remaining buffer with `flush_reason: "manual_flush"`), `"reset"` (clear pending text, overlap history, and clock), `"ping"` (keepalive).
+A WS client may omit `session_id` on its first valid message, creating a fresh unique session; the reply contains that capability. Every later message on that socket is bound to that capability. A new socket can reconnect with a valid token. Never send a token through a URL. The WS reply is a plain `StreamUpdate` JSON object plus `processing_ms` (measured after receipt, not end-to-end) and `asr_available`. On invalid input, a structured response contains `error` and `error_code`. HTTP returns 404 for expired/unknown tokens, 409 for concurrent mutation of the same session, 429 for capacity, and 413/422 for size or field limits. WebSocket closes on oversized messages, forbidden browser origin/host, or 120 seconds of idle; reconnect using the same unexpired token.
 
-**Server → Client messages:**
+One accepted request per session is processed at a time; send chunks in order. A response lost on disconnect may already have changed server state, so do not automatically replay it. Explicit `flush: true` emits pending text, and `reset: true` clears pending text/timing/overlap history. These are booleans, not message type strings. No server-driven signing queue, true microphone PCM ingestion or automatic silent flush is established by this transport.
 
-- `ready` (sent on connect):
-  ```json
-  { "type": "ready", "session_id": "live-001", "schema_version": "1.0.0" }
-  ```
-- `update` (mirrors `StreamUpdate.to_dict()` from `streaming.py`):
-  ```json
-  {
-    "type": "update",
-    "session_id": "live-001",
-    "flushed": true,
-    "emitted": [
-      {
-        "cue_index": 1,
-        "cue_id": "stream-0001",
-        "start_sec": 0.0,
-        "end_sec": 2.7692,
-        "source_text": "Today India launched a new satellite.",
-        "english_text": "Today India launched a new satellite.",
-        "source_language": "eng_Latn",
-        "source_language_label": "English",
-        "translation_backend": "identity_en",
-        "gloss_tokens": [
-          {
-            "gloss": "TODAY",
-            "token_type": "time",
-            "source_word": "Today",
-            "start_sec": 0.0,
-            "end_sec": 0.5538,
-            "pose_source": "procedural_baseline",
-            "nmm": "topic"
-          }
-        ],
-        "nmm_markers": ["topic"],
-        "flush_reason": "sentence_boundary",
-        "warnings": []
-      }
-    ],
-    "pending_text": "",
-    "pending_word_count": 0,
-    "deduplicated_words": 0,
-    "buffer_age_sec": 0.0
-  }
-  ```
-  `flush_reason` is one of `"sentence_boundary" | "max_words" | "max_buffer_sec" | "manual_flush"`.
-- `pong` / `error`:
-  ```json
-  { "type": "pong", "ts": 1.25 }
-  { "type": "error", "code": "invalid_payload", "detail": "max_words must be >= 2" }
-  ```
+### Request limits
 
-When proxying `/api/ws/stream` behind [`deploy/nginx.conf`](../deploy/nginx.conf), add `proxy_set_header Upgrade $http_upgrade;` and `proxy_set_header Connection "upgrade";` in the WebSocket location block.
+Max HTTP body 256,000 bytes (including multipart), max script text 16,000 characters, max stream chunk 2,000 characters, max WS JSON frame 16,384 bytes, max pending stream text 8,000 characters. The plan API rejects over 600 cues, 300 seconds or 9,001 generated frames before frame allocation. Two expensive jobs may execute concurrently; excess work fails quickly. Body read and WS idle timers bound input waiting; a model computation already running is not forcibly canceled. Split long inputs into smaller clips.
+
+Default browser origins are exact loopback HTTP origins on ports 3000, 4173, 5173, 8000 and 8080 (also default port 80). API requests from browser origins outside this list are rejected; explicitly configure exact additional trusted origins with `ISL_ALLOWED_ORIGINS` and host names with `ISL_ALLOWED_HOSTS`. For a local Chrome extension use its exact `chrome-extension://<installed-extension-id>` origin when needed. This is not public-service auth; use a separate authenticated design for any multi-user/network deployment. Vite and Nginx proxy HTTP and WS, and the Studio uses same-origin endpoints by default.
 
 ## 4. Optional MIT ASR Installation
 

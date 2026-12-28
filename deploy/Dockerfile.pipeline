@@ -22,10 +22,10 @@ RUN set -eux; \
         apt-get install -y --no-install-recommends build-essential; \
         rm -rf /var/lib/apt/lists/*; \
         pip install --upgrade pip setuptools wheel; \
-        pip install "./packages/pipeline[api,indic]"; \
+        pip install "./packages/pipeline[api,indic,pose]"; \
     else \
         pip install --upgrade pip setuptools wheel; \
-        pip install "./packages/pipeline[api]"; \
+        pip install "./packages/pipeline[api,pose]"; \
     fi
 
 FROM python:3.12-slim AS runtime

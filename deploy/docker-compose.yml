@@ -9,6 +9,9 @@ services:
       # Optional Hugging Face token for gated IndicTrans2 access; pass via shell or untracked .env.
       HF_TOKEN: "${HF_TOKEN:-}"
       HF_HOME: /var/cache/huggingface
+      # Exact custom browser origins/hosts; keep both services loopback-only.
+      ISL_ALLOWED_ORIGINS: "${ISL_ALLOWED_ORIGINS:-}"
+      ISL_ALLOWED_HOSTS: "${ISL_ALLOWED_HOSTS:-}"
     volumes:
       - ../data/lexicon:/app/data/lexicon:ro
       - ../data/models:/app/data/models:ro
@@ -37,7 +40,7 @@ services:
       pipeline:
         condition: service_healthy
     ports:
-      - "${WEB_PORT:-8080}:80"
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
     restart: unless-stopped
 
 volumes:

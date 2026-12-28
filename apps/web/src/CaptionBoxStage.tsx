@@ -1174,9 +1174,17 @@ export const CaptionBoxStage = forwardRef<CaptionBoxStageHandle, CaptionBoxStage
     }, [exportMode, isPlaying, videoElement, currentTimeRef, renderSceneAtTime]);
 
     const nmmMeta = NMM_LABELS[overlay.nmm];
+    // Legacy neural plans explicitly warned that their lexicon label was schema
+    // compatibility only. Recognize them as generated without mutating old files.
+    const legacyNeural = plan.warnings.some((warning) =>
+      typeof warning === 'string' && warning.includes('Frames exported from decoded L3 neural pose sequence'));
+    const isNeural = overlay.token?.pose_origin === 'neural_generated' ||
+      (legacyNeural && overlay.poseSource === 'lexicon');
     const sourceMeta = overlay.cue && !overlay.token
       ? { text: 'Signing unavailable · Text only', isLexicon: false }
-      : poseSourceLabel(overlay.poseSource);
+      : isNeural
+        ? { text: 'Neural preview · Unvalidated', isLexicon: false }
+        : poseSourceLabel(overlay.poseSource);
 
     return (
       <div

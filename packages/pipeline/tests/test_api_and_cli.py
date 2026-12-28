@@ -142,13 +142,14 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
     assert len(tr_en["cues"]) == 2
 
     # /api/stream-chunk handles reset-only, Devanagari danda flush, and manual flush.
+    edge_session = client.post("/api/stream-session").json()["session_id"]
     r_reset = client.post(
         "/api/stream-chunk",
-        json={"session_id": "edge-sess", "reset": True, "text": "", "prefer_neural": False},
+        json={"session_id": edge_session, "reset": True, "text": "", "prefer_neural": False},
     )
     assert r_reset.status_code == 200
     assert r_reset.json() == {
-        "session_id": "edge-sess",
+        "session_id": edge_session,
         "flushed": False,
         "emitted": [],
         "pending_text": "",
@@ -160,7 +161,7 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
     r_danda = client.post(
         "/api/stream-chunk",
         json={
-            "session_id": "edge-sess",
+            "session_id": edge_session,
             "text": "नमस्ते। कल मैं",
             "timestamp_sec": 0.0,
             "source_lang": "auto",
@@ -176,7 +177,7 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
 
     r_flush = client.post(
         "/api/stream-chunk",
-        json={"session_id": "edge-sess", "text": "", "flush": True, "timestamp_sec": 0.5, "prefer_neural": False},
+        json={"session_id": edge_session, "text": "", "flush": True, "timestamp_sec": 0.5, "prefer_neural": False},
     )
     assert r_flush.status_code == 200
     flush_body = r_flush.json()
