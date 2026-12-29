@@ -185,3 +185,36 @@ def test_api_validation_and_edge_cases_if_fastapi_installed() -> None:
     assert flush_body["flushed"] is True
     assert flush_body["emitted"][0]["flush_reason"] == "manual_flush"
     assert flush_body["pending_text"] == ""
+
+
+@pytest.mark.parametrize("fmt", ["srt", "vtt"])
+@pytest.mark.parametrize("route", ["/api/subtitles", "/api/plan", "/api/translate"])
+def test_api_preserves_whitespace_separated_lesson_cues(fmt: str, route: str) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from isl_caption.api import create_app
+
+    if fmt == "srt":
+        text = (
+            "1\n00:00:01,000 --> 00:00:03,000\nA triangle has three sides.\n \t\n"
+            "2\n00:00:04,000 --> 00:00:07,000\nA square has four equal sides.\n"
+        )
+    else:
+        text = (
+            "WEBVTT\n\n00:01.000 --> 00:03.000\nA triangle has three sides.\n \t\n"
+            "00:04.000 --> 00:07.000\nA square has four equal sides.\n"
+        )
+    client = TestClient(create_app())
+    if route == "/api/subtitles":
+        response = client.post(route, files={"file": (f"lesson.{fmt}", text, "text/plain")},
+                               data={"fps": "5", "prefer_neural": "false"})
+    else:
+        response = client.post(route, json={"text": text, "format": fmt, "fps": 5,
+                                            "prefer_neural": False})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["duration_sec"] == 7.0
+    assert [(cue["index"], cue["start_sec"], cue["end_sec"], cue["source_text"]) for cue in body["cues"]] == [
+        (1, 1.0, 3.0, "A triangle has three sides."),
+        (2, 4.0, 7.0, "A square has four equal sides."),
+    ]
