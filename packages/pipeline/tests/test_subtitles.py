@@ -106,3 +106,27 @@ def test_parse_subtitles_auto_dispatch() -> None:
     assert len(cues) == 1
     with pytest.raises(ValueError, match="Unsupported subtitle format"):
         parse_subtitles("hi", fmt="ass")
+
+
+@pytest.mark.parametrize("separator", ["\n \t\n", "\r\n  \r\n\t\r\n"])
+@pytest.mark.parametrize("fmt", ["srt", "vtt"])
+def test_timed_subtitle_whitespace_only_separators(fmt: str, separator: str) -> None:
+    if fmt == "srt":
+        fixture = (
+            "1\n00:00:01,000 --> 00:00:03,000\nA triangle has\n   three sides."
+            + separator
+            + "2\n00:00:04,000 --> 00:00:07,000\nA square has four equal sides."
+        )
+    else:
+        fixture = (
+            "WEBVTT" + separator + "NOTE Synthetic lesson metadata" + separator
+            + "00:01.000 --> 00:03.000\nA triangle has\n   three sides."
+            + separator
+            + "00:04.000 --> 00:07.000\nA square has four equal sides."
+        )
+    resolved, cues = parse_subtitles(fixture, fmt=fmt)
+    assert resolved == fmt
+    assert [(cue.index, cue.start_sec, cue.end_sec, cue.text) for cue in cues] == [
+        (1, 1.0, 3.0, "A triangle has three sides."),
+        (2, 4.0, 7.0, "A square has four equal sides."),
+    ]

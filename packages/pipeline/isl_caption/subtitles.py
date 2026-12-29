@@ -23,6 +23,9 @@ _TIMESTAMP_RE = re.compile(
 _HTML_TAG_RE = re.compile(r"</?[^>]+>")
 _ASS_TAG_RE = re.compile(r"\{\\[^}]*\}")
 _WHITESPACE_RE = re.compile(r"\s+")
+# Treat horizontal-whitespace-only lines as cue separators, too.
+# Split only between lines; indentation on an actual caption line is not a separator.
+_CUE_BLOCK_SEPARATOR_RE = re.compile(r"\n(?:[ \t]*\n)+")
 _WORD_TOKEN_RE = re.compile(r"[\w\u0900-\u0DFF\u1C50-\u1C7F\uABC0-\uABFF\u0600-\u06FF]+", re.UNICODE)
 
 _ABBREVIATIONS: frozenset[str] = frozenset(
@@ -101,7 +104,7 @@ def detect_format(text: str) -> SubtitleFormat:
 def parse_srt(text: str) -> list[RawCue]:
     """Parse SubRip (.srt) cues."""
     normalized = _normalize_text_input(text)
-    blocks = re.split(r"\n{2,}", normalized.strip())
+    blocks = _CUE_BLOCK_SEPARATOR_RE.split(normalized.strip())
     cues: list[RawCue] = []
 
     for block in blocks:
@@ -143,7 +146,7 @@ def parse_srt(text: str) -> list[RawCue]:
 def parse_vtt(text: str) -> list[RawCue]:
     """Parse WebVTT (.vtt) cues, skipping headers, NOTE, STYLE, and REGION blocks."""
     normalized = _normalize_text_input(text)
-    blocks = re.split(r"\n{2,}", normalized.strip())
+    blocks = _CUE_BLOCK_SEPARATOR_RE.split(normalized.strip())
     cues: list[RawCue] = []
 
     for block_pos, block in enumerate(blocks):
