@@ -114,6 +114,15 @@ try:
         prefer_neural: StrictBool = Field(default=True)
         allow_non_commercial: StrictBool | None = Field(default=None)
 
+        # This is a text transport, not server-side audio ingestion. Reject
+        # unknown fields instead of silently acknowledging dropped audio or
+        # misspelled caption fields, including on the implicit-session WS path.
+        if hasattr(BaseModel, "model_config"):  # Pydantic v2
+            model_config = {"extra": "forbid"}
+        else:
+            class Config:
+                extra = "forbid"
+
     class StreamPlanRequest(BaseModel):
         session_id: str = Field(..., min_length=1, max_length=128)
         stream_generation: conint(strict=True, ge=0, le=2_147_483_647)
