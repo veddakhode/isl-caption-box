@@ -38,6 +38,7 @@ from .dataset import (
     guard_glosl_isl_access,
 )
 from .heldout_training import add_heldout_arguments, prepare_heldout_dataset, checkpoint_sha256, require_new_output
+from .evaluation_gate import _read_json
 from .provenance import (
     ProvenanceReport,
     ProvenanceViolationError,
@@ -485,13 +486,17 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
 
     # Also enforce Stage-1 VQ-VAE provenance sidecar matches track (prevent NC->commercial bleed!).
     vq_meta_path = vq_ckpt_path.with_name(f"{vq_ckpt_path.name}.meta.json")
+    tokenizer_binding = None
     if args.track == "commercial":
         if not vq_meta_path.is_file():
             raise ProvenanceViolationError(
                 f"PROVENANCE WALL BLOCKED (track='commercial'): missing Stage-1 provenance sidecar "
                 f"'{vq_meta_path}'. Cannot verify VQ-VAE weights are commercial-safe."
             )
-        vq_meta = json.loads(vq_meta_path.read_text(encoding="utf-8"))
+        if selected_dataset is not None:
+            vq_meta, tokenizer_sidecar_sha = _read_json(vq_meta_path)
+        else:
+            vq_meta = json.loads(vq_meta_path.read_text(encoding="utf-8"))
         if vq_meta.get("commercial_safe") is not True or vq_meta.get("training_track") != "commercial":
             raise ProvenanceViolationError(
                 f"PROVENANCE WALL BLOCKED (track='commercial'): Stage-1 VQ-VAE checkpoint "
@@ -499,9 +504,14 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
             )
 
     if selected_dataset is not None:
+        tokenizer_sha = checkpoint_sha256(vq_ckpt_path)
         if (vq_meta.get("heldout_training") != selected_dataset.boundary
-                or vq_meta.get("checkpoint_sha256") != checkpoint_sha256(vq_ckpt_path)):
+                or vq_meta.get("checkpoint_sha256") != tokenizer_sha
+                or vq_meta.get("model_type") != "DisentangledPoseVQVAE"
+                or vq_meta.get("temporal_contract") != "true_frames_masked_v1"
+                or vq_meta.get("landmark_contract") != "observed_points_v1"):
             raise ValueError("Stage-1 checkpoint does not match reviewed training selection")
+        tokenizer_binding = {"checkpoint_sha256": tokenizer_sha, "sidecar_sha256": tokenizer_sidecar_sha}
         dataset = selected_dataset
     elif source == "glosl-isl":
         dataset: Any = GloslISLTarShardDataset(
@@ -525,8 +535,14 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     vq_payload = torch.load(vq_ckpt_path, map_location=device, weights_only=True)
-    if selected_dataset is not None and (vq_payload.get("heldout_training") != selected_dataset.boundary
-            or vq_meta.get("checkpoint_sha256") != checkpoint_sha256(vq_ckpt_path)):
+    if selected_dataset is not None and (
+            not isinstance(vq_payload, dict)
+            or vq_payload.get("heldout_training") != selected_dataset.boundary
+            or vq_payload.get("config") != vq_meta.get("model_config")
+            or vq_payload.get("training_track") != "commercial"
+            or vq_payload.get("commercial_safe") is not True
+            or tokenizer_binding["checkpoint_sha256"] != checkpoint_sha256(vq_ckpt_path)
+            or tokenizer_binding["sidecar_sha256"] != checkpoint_sha256(vq_meta_path)):
         raise ValueError("Stage-1 checkpoint payload does not match reviewed training selection")
     if (vq_payload.get("temporal_contract") != "true_frames_masked_v1" or vq_payload.get("landmark_contract") != "observed_points_v1") and not getattr(args, "allow_legacy_vqvae", False):
         raise ValueError("Legacy VQ-VAE uses old padding or landmark-mask semantics; retrain Stage 1 or explicitly pass --allow-legacy-vqvae for experimental comparison.")
@@ -628,6 +644,9 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
 
     out_path = Path(args.out)
     if selected_dataset is not None:
+        if (tokenizer_binding["checkpoint_sha256"] != checkpoint_sha256(vq_ckpt_path)
+                or tokenizer_binding["sidecar_sha256"] != checkpoint_sha256(vq_meta_path)):
+            raise ValueError("Stage-1 tokenizer bytes changed during training")
         require_new_output(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -641,6 +660,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
             "vocab": dataset.vocab.to_dict(),
             "state_dict": model.state_dict(),
             "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
+            "tokenizer_binding": tokenizer_binding,
             "training_track": report.training_track,
             "commercial_safe": report.commercial_safe,
             "datasets": list(report.datasets),
@@ -653,6 +673,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         report,
         extra={
             "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
+            "tokenizer_binding": tokenizer_binding,
             "checkpoint_sha256": checkpoint_sha256(out_path) if selected_dataset is not None else None,
             "seed": 20261229 if selected_dataset is not None else None,
             "model_type": "GlossToPoseTransformer",

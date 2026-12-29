@@ -4,9 +4,9 @@ This is a separate **Stage-1 numerical reconstruction** evaluator, not
 an end-to-end sign generator, native-language or signer-generalization score.
 It never optimizes a model, evaluates only one explicitly selected non-training
 role per invocation, and does not integrate model selection or final-test
-single-use enforcement. Stage 2's tokenizer checkpoint digest is not currently
-bound into the Stage-2 payload; do not attempt Stage-2 evaluation by substituting
-a different tokenizer. That requires a separate audited integration.
+single-use enforcement. Stage 2 has a separate experimental [teacher-forced evaluator](EXPERIMENTAL_HELDOUT_STAGE2_EVALUATION.md)
+requiring newly bound tokenizer bytes; do not substitute a different tokenizer
+or retrofit legacy checkpoints.
 
 Prepare a separately reviewed immutable config JSON, with exact fields:
 

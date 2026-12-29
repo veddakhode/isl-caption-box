@@ -82,15 +82,15 @@ class HeldoutEvaluationDataset(LexiconManifestDataset):
         return sample
 
 
-def prepare_evaluation(args):
-    """Validate frozen bytes and select one role without decoding any poses."""
+def prepare_selection(args, *, config_version, metric_version, extra_keys=(), claim_limit):
+    """Validate one frozen role and return only its held-out selection."""
     config, config_sha = _read_json(args.config)
     _require(_sha(args.expected_config_sha256) and config_sha == args.expected_config_sha256,
              "evaluation config commitment changed")
-    _require(isinstance(config, dict) and set(config) == _CONFIG_KEYS
-             and config["schema_version"] == CONFIG_VERSION
-             and config["metric_contract"] == METRIC_VERSION
-             and all(_sha(config[x]) for x in ("plan_sha256", "checkpoint_sha256", "sidecar_sha256"))
+    _require(isinstance(config, dict) and set(config) == _CONFIG_KEYS | set(extra_keys)
+             and config["schema_version"] == config_version
+             and config["metric_contract"] == metric_version
+             and all(_sha(config[x]) for x in ("plan_sha256", "checkpoint_sha256", "sidecar_sha256", *extra_keys))
              and config["role"] in ("validation", "test")
              and type(config["max_frames"]) is int and 1 <= config["max_frames"] <= 4096,
              "invalid frozen evaluation config")
@@ -122,6 +122,26 @@ def prepare_evaluation(args):
         "consent_ledger_sha256": plan.consent_ledger_sha256,
         "vocabulary": {"tokens": list(plan.vocabulary.tokens)}, "train_rows": train.count,
     }
+    data = HeldoutEvaluationDataset(args.manifest, selection,
+                                     max_frames=config["max_frames"])
+    receipt = {
+        "mode": "heldout_evaluation_preflight_only", "scored": False,
+        "role": selection.role, "plan_sha256": plan.plan_sha256,
+        "partition_sha256": selection.partition_sha256, "config_sha256": config_sha,
+        "checkpoint_sha256": config["checkpoint_sha256"],
+        "sidecar_sha256": config["sidecar_sha256"], "scheduled_rows": len(data),
+        "metric_contract": metric_version, "claim_limit": claim_limit,
+    }
+    if selection.role == "test":
+        receipt["finalization_id"] = selection.finalization_id
+    return config, data, receipt, boundary
+
+
+def prepare_evaluation(args):
+    """Stage-1 preflight: validate role and frozen model provenance before decoding."""
+    config, data, receipt, boundary = prepare_selection(
+        args, config_version=CONFIG_VERSION, metric_version=METRIC_VERSION, claim_limit=CLAIM_LIMIT,
+    )
     ckpt = Path(args.checkpoint)
     sidecar, sidecar_sha = _read_json(ckpt.with_name(ckpt.name + ".meta.json"))
     _require(sidecar_sha == config["sidecar_sha256"] and
@@ -140,18 +160,6 @@ def prepare_evaluation(args):
     _require(model_config == sidecar["model_config"], "noncanonical model config")
     # Reject non-finite numeric JSON values (including model parameters) here.
     json.dumps(model_config, allow_nan=False)
-    data = HeldoutEvaluationDataset(args.manifest, selection,
-                                     max_frames=config["max_frames"])
-    receipt = {
-        "mode": "heldout_evaluation_preflight_only", "scored": False,
-        "role": selection.role, "plan_sha256": plan.plan_sha256,
-        "partition_sha256": selection.partition_sha256, "config_sha256": config_sha,
-        "checkpoint_sha256": config["checkpoint_sha256"],
-        "sidecar_sha256": config["sidecar_sha256"], "scheduled_rows": len(data),
-        "metric_contract": METRIC_VERSION, "claim_limit": CLAIM_LIMIT,
-    }
-    if selection.role == "test":
-        receipt["finalization_id"] = selection.finalization_id
     return data, receipt, boundary, model_config
 
 
