@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Check,
@@ -202,6 +202,16 @@ async function requestPipelinePlan(
 export function App() {
   const exportMode = useMemo(() => isExportModeUrl(), []);
   const [educatorMode, setEducatorMode] = useState(() => new URLSearchParams(window.location.search).get("view") === "educator");
+  // Switching views removes the invoking control. Keep keyboard focus in the new
+  // view, but do not steal focus on a direct-link initial mount.
+  const pendingViewFocus = useRef(false);
+  const educatorHeading = useRef<HTMLHeadingElement>(null);
+  const studioEducatorButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!pendingViewFocus.current) return;
+    pendingViewFocus.current = false;
+    (educatorMode ? educatorHeading.current : studioEducatorButton.current)?.focus();
+  }, [educatorMode]);
   const stageRef = useRef<CaptionBoxStageHandle | null>(null);
   const currentTimeRef = useRef<number>(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -700,6 +710,7 @@ export function App() {
     videoRef.current?.pause(); setIsPlaying(false); setIsRigReady(false); setEducatorRenderError(null);
     if (!next && currentTimeRef.current > plan.duration_sec) { currentTimeRef.current = plan.duration_sec; setCurrentTime(plan.duration_sec); }
     if (next) setPlaybackRate(prev => prev > 1.5 ? 1 : prev);
+    pendingViewFocus.current = true;
     setEducatorMode(next);
     const url = new URL(window.location.href);
     if (next) url.searchParams.set('view', 'educator'); else url.searchParams.delete('view');
@@ -835,7 +846,7 @@ export function App() {
   }
 
   if (educatorMode) {
-    return <DigitalEducator plan={plan} planUsable={!videoUrl || (captionAssociation?.videoUrl === videoUrl && captionAssociation.plan === plan)} videoUrl={videoUrl} videoName={videoName} videoElement={videoEl} videoDuration={videoDuration}
+    return <DigitalEducator headingRef={educatorHeading} plan={plan} planUsable={!videoUrl || (captionAssociation?.videoUrl === videoUrl && captionAssociation.plan === plan)} videoUrl={videoUrl} videoName={videoName} videoElement={videoEl} videoDuration={videoDuration}
       duration={educatorDuration} time={currentTime} playing={isPlaying} rate={playbackRate} playbackError={educatorPlaybackError} captionNotice={plannerNotice}
       avatar={avatarStatus} rigReady={isRigReady} renderError={educatorRenderError} onStudio={() => changePlayerView(false)}
       onVideoRef={handleVideoRef} onVideoMetadata={handleEducatorMetadata} onVideoTime={handleEducatorVideoTime}
@@ -878,7 +889,7 @@ export function App() {
 
         <div className="header-badges">
           <a className="btn btn--secondary learn-studio-link" href="/learn">Learn ISL</a>
-          <button type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
+          <button ref={studioEducatorButton} type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
           <span className="pill-badge pill-badge--teal">
             <span className="status-dot status-dot--teal" aria-hidden="true" />
             {autoLiveEnabled ? 'Live stream' : plan.source_language_label}
