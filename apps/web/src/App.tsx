@@ -5,7 +5,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Eye,
   FileJson,
   FileText,
   Film,
@@ -22,6 +21,7 @@ import {
   UserRound,
   AlertTriangle,
 } from 'lucide-react';
+import './studioWorkspace.css';
 import { CaptionBoxStage, type CaptionBoxStageHandle } from './CaptionBoxStage.tsx';
 import { isExportModeUrl, registerExportHook } from './exportHook.ts';
 import { LOCAL_AVATAR_URL, localAvatarSelected, checkAvatarFileSelection } from './avatarPolicy.ts';
@@ -46,6 +46,15 @@ import {
 import type { StreamClause } from './useLiveStream.ts';
 
 type InspectorTab = 'script' | 'live' | 'avatar' | 'export';
+type StudioTheme = 'quiet-teal' | 'ivory-indigo' | 'night-ink';
+function parseStudioTheme(value: string | null): StudioTheme {
+  return value === 'ivory-indigo' || value === 'night-ink' ? value : 'quiet-teal';
+}
+const STUDIO_THEME_KEY = 'signsaath.studio.theme';
+function readStudioTheme(): StudioTheme {
+  try { return parseStudioTheme(localStorage.getItem(STUDIO_THEME_KEY)); }
+  catch { return 'quiet-teal'; }
+}
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const BOX_SIZES: BoxSize[] = ['S', 'M', 'L'];
@@ -263,6 +272,7 @@ export function App() {
 
   const [usePipelineApi, setUsePipelineApi] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<InspectorTab>('script');
+  const [studioTheme, setStudioTheme] = useState<StudioTheme>(readStudioTheme);
   const [autoLiveEnabled, setAutoLiveEnabled] = useState(false);
   const livePlanRequester = useRef<((request: StreamPlanRequest, signal: AbortSignal) => Promise<StreamPlanResult>) | null>(null);
   const [liveQueue] = useState(() => new LiveAvatarQueue({
@@ -870,334 +880,53 @@ export function App() {
   const progressPct = plan.duration_sec > 0 ? Math.min(100, Math.max(0, (currentTime / plan.duration_sec) * 100)) : 0;
 
   return (
-    <div className="studio-shell">
+    <div className="studio-shell" data-studio-theme={studioTheme}>
       <header className="studio-header">
-        <div className="brand-block">
-          <div className="brand-mark" aria-hidden="true">
-            <Sparkles size={16} />
-          </div>
-          <div className="brand-copy">
-            <div className="brand-title-row">
-              <h1 className="brand-title">SignSaath Studio</h1>
-              <span className="version-chip">v{plan.version}</span>
-            </div>
-            <p className="brand-subtitle">
-              Real-time VRM 1.0 sign captioning · 22 scheduled Indic languages · Zero Blender at runtime
-            </p>
-          </div>
-        </div>
-
+        <h1 className="brand-title"><span>SignSaath</span>{' '}<span className="studio-brand-section">Studio</span></h1>
         <div className="header-badges">
+          <label className="studio-theme-label"><span>Theme</span>
+            <select value={studioTheme} onChange={(event) => {
+              const theme = parseStudioTheme(event.target.value);
+              setStudioTheme(theme);
+              try { localStorage.setItem(STUDIO_THEME_KEY, theme); } catch { /* session-only preference */ }
+            }} aria-label="Studio theme">
+              <option value="quiet-teal">Quiet Teal</option>
+              <option value="ivory-indigo">Ivory Indigo</option>
+              <option value="night-ink">Night Ink</option>
+            </select>
+          </label>
           <a className="btn btn--secondary learn-studio-link" href="/learn">Learn ISL</a>
-          <button ref={studioEducatorButton} type="button" className="btn btn--primary" onClick={() => changePlayerView(true)}>Digital Educator</button>
-          <span className="pill-badge pill-badge--teal">
-            <span className="status-dot status-dot--teal" aria-hidden="true" />
-            {autoLiveEnabled ? 'Live stream' : plan.source_language_label}
-          </span>
-          <span className="pill-badge pill-badge--muted">
-            {autoLiveEnabled ? 'Captured-only preview' : plan.translation_backend}
-          </span>
-          <span className="pill-badge pill-badge--amber" title="Honest accuracy boundary">
-            <AlertTriangle size={12} /> {autoLiveEnabled ? 'Unvalidated live preview' : 'Baseline Preview'}
-          </span>
+          <button ref={studioEducatorButton} type="button" className="btn btn--secondary" onClick={() => changePlayerView(true)}>Digital Educator</button>
         </div>
       </header>
-
-      <main className="studio-grid">
-        {/* LEFT COLUMN: Cinema Stage + Transport Dock + Timeline Inspector */}
-        {activeTab === 'live' && autoLiveEnabled ? <LiveAvatarViewport queue={liveQueue} onDisable={()=>setAutoLivePreview(false)}/> : <section className="stage-column" aria-label="Caption box preview stage">
-          <div
-            className={`stage-viewport ${videoUrl ? 'has-video' : ''}`}
-          >
-            <div className="stage-hud-top" aria-hidden="true">
-              <span className="stage-hud-pill">
-                <span className="status-dot status-dot--live" />
-                {avatarStatus.error ? 'AVATAR FALLBACK' : isPlaying ? 'PLAYING' : isRigReady ? 'READY' : 'LOADING RIG'}
-              </span>
-              <span className="stage-hud-pill stage-hud-pill--mono">
-                {plan.fps} fps · {formatClock(plan.duration_sec)} · {plan.cues.length} cues
-              </span>
-            </div>
-
-            {!videoUrl && educatorPlaybackError && <div className="notice-banner notice-banner--amber" role="alert">{educatorPlaybackError}</div>}
-            {videoUrl && (
-              <video
-                key={videoUrl}
-                ref={handleVideoRef}
-                src={videoUrl}
-                className="base-video"
-                playsInline
-                onLoadedMetadata={e => handleEducatorMetadata(e.currentTarget)}
-                onEnded={() => setIsPlaying(false)}
-                onError={e=>handleEducatorVideoError(e.currentTarget)}
-                onTimeUpdate={(e) => {
-                  if (!isPlaying) {
-                    const t = e.currentTarget.currentTime;
-                    currentTimeRef.current = t;
-                    setCurrentTime(t);
-                    stageRef.current?.renderTimeExact(t, true);
-                  }
-                }}
-              />
-            )}
-
-            {videoUrl && pipEnabled ? (
-              <div
-                className="pip-anchor"
-                style={{ right: `${pipOffset.x}px`, bottom: `${pipOffset.y}px` }}
-              >
-                <div
-                  className="pip-drag-handle"
-                  onPointerDown={handlePipPointerDown}
-                  onPointerMove={handlePipPointerMove}
-                  onPointerUp={handlePipPointerUp}
-                  title="Drag to reposition caption box"
-                >
-                  <GripHorizontal size={14} />
-                  <span>PiP Overlay · {boxSize}</span>
-                </div>
-                <CaptionBoxStage
-                  ref={stageRef}
-                  plan={plan}
-                  currentTimeRef={currentTimeRef}
-                  isPlaying={isPlaying}
-                  playbackRate={playbackRate}
-                  videoElement={videoEl}
-                  vrmFile={vrmFile}
-                  exportMode={false}
-                  boxSize={boxSize}
-                  showGloss={showGloss}
-                  showNmm={showNmm}
-                  showMotionTrails={showMotionTrails}
-                  handClarityMode={handClarityMode}
-                  defaultAvatarUrl={selectedAvatarUrl}
-                  onTimeUpdate={setCurrentTime}
-                  onEnded={() => setIsPlaying(false)}
-                  onAvatarInfoChange={setAvatarStatus}
-                  onReadyChange={setIsRigReady}
-                />
-              </div>
-            ) : (
-              <div className="stage-centered">
-                <div className="stage-spotlight" aria-hidden="true" />
-                <div className="stage-checkerboard" aria-hidden="true" />
-                <CaptionBoxStage
-                  ref={stageRef}
-                  plan={plan}
-                  currentTimeRef={currentTimeRef}
-                  isPlaying={isPlaying}
-                  playbackRate={playbackRate}
-                  videoElement={null}
-                  vrmFile={vrmFile}
-                  exportMode={false}
-                  boxSize={boxSize}
-                  showGloss={showGloss}
-                  showNmm={showNmm}
-                  showMotionTrails={showMotionTrails}
-                  handClarityMode={handClarityMode}
-                  defaultAvatarUrl={selectedAvatarUrl}
-                  onTimeUpdate={setCurrentTime}
-                  onEnded={() => setIsPlaying(false)}
-                  onAvatarInfoChange={setAvatarStatus}
-                  onReadyChange={setIsRigReady}
-                />
-              </div>
-            )}
-          </div>
-
-          {/* Floating Transport Dock */}
-          <div className="transport-dock">
-            <div className="transport-bar">
-              <div className="transport-buttons">
-                <button
-                  type="button"
-                  className="btn btn--primary btn--play"
-                  onClick={handlePlayPause}
-                  aria-label={isPlaying ? 'Pause playback' : 'Play caption box'}
-                >
-                  {isPlaying ? <Pause size={15} /> : <Play size={15} />}
-                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--icon"
-                  onClick={handleReset}
-                  aria-label="Reset to start"
-                  title="Reset to start"
-                >
-                  <RotateCcw size={15} />
-                </button>
-              </div>
-
-              <div className="scrubber-wrap">
-                <span className="mono-time">{formatClock(currentTime)}</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={plan.duration_sec}
-                  step={0.01}
-                  value={Math.min(currentTime, plan.duration_sec)}
-                  onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
-                  className="scrubber"
-                  style={{ '--progress': `${progressPct}%` } as React.CSSProperties}
-                  aria-label="Seek timeline"
-                />
-                <span className="mono-time mono-time--dim">{formatClock(plan.duration_sec)}</span>
-              </div>
-
-              <div className="transport-options">
-                <label className="sr-only" htmlFor="speed-select">Playback speed</label>
-                <select
-                  id="speed-select"
-                  className="compact-select"
-                  value={playbackRate}
-                  onChange={(e) => handleSpeedChange(Number.parseFloat(e.target.value))}
-                  aria-label="Playback speed"
-                >
-                  {SPEEDS.map((sp) => (
-                    <option key={sp} value={sp}>{sp}x</option>
-                  ))}
-                </select>
-
-                <div className="segmented" role="group" aria-label="Caption box size">
-                  {BOX_SIZES.map((sz) => (
-                    <button
-                      key={sz}
-                      type="button"
-                      className={`seg-btn ${boxSize === sz ? 'is-active' : ''}`}
-                      onClick={() => setBoxSize(sz)}
-                    >
-                      {sz}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="toggle-strip">
-              <span className="toggle-strip-label">
-                <SlidersHorizontal size={12} aria-hidden="true" />
-                Overlays
-              </span>
-              <label className="toggle-chip">
-                <input type="checkbox" checked={showGloss} onChange={(e) => setShowGloss(e.target.checked)} />
-                <span>ISL Gloss</span>
-              </label>
-              <label className="toggle-chip">
-                <input type="checkbox" checked={showNmm} onChange={(e) => setShowNmm(e.target.checked)} />
-                <span>NMM Badges</span>
-              </label>
-              <label className="toggle-chip">
-                <input
-                  type="checkbox"
-                  checked={showMotionTrails}
-                  onChange={(e) => setShowMotionTrails(e.target.checked)}
-                />
-                <span>Motion Trails</span>
-              </label>
-              <label className="toggle-chip">
-                <input
-                  type="checkbox"
-                  checked={handClarityMode}
-                  onChange={(e) => setHandClarityMode(e.target.checked)}
-                />
-                <span>Hand Clarity</span>
-              </label>
-              {videoUrl && (
-                <label className="toggle-chip">
-                  <input type="checkbox" checked={pipEnabled} onChange={(e) => setPipEnabled(e.target.checked)} />
-                  <span>Corner PiP</span>
-                </label>
-              )}
-              <button
-                type="button"
-                className="avatar-chip"
-                title={avatarTooltip}
-                onClick={() => setActiveTab('avatar')}
-              >
-                <UserRound size={12} />
-                <span className="avatar-chip-name">
-                  {avatarStatus.mode === 'vrm'
-                    ? avatarStatus.name
-                    : 'Built-in'}
-                </span>
-                {avatarStatus.mode === 'vrm' && (
-                  <span className="avatar-chip-license">
-                    Local
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Interactive Gloss & NMM Timeline Inspector */}
-          <div className="panel inspector-panel">
-            <div className="panel-head">
-              <div className="panel-title-group">
-                <Eye size={14} className="panel-title-icon" aria-hidden="true" />
-                <h2>Gloss &amp; NMM Timeline</h2>
-              </div>
-              <span className="panel-meta">{plan.cues.length} cues · {plan.fps} fps</span>
-            </div>
-            <div className="cue-list">
-              {plan.cues.map((cue) => {
-                const isCueActive = cue.id === activeCueId;
-                return (
-                  <div
-                    key={cue.id}
-                    className={`cue-card ${isCueActive ? 'is-active' : ''}`}
-                  >
-                    <div className="cue-card-top">
-                      <button
-                        type="button"
-                        className="cue-jump-btn"
-                        onClick={() => seekTo(cue.start_sec)}
-                      >
-                        <span className="cue-index">#{String(cue.index).padStart(2, '0')}</span>
-                        <span className="mono-time mono-time--dim">
-                          {formatClock(cue.start_sec)} – {formatClock(cue.end_sec)}
-                        </span>
-                      </button>
-                      <div className="cue-nmm-list">
-                        {cue.nmm_markers.map((m) => (
-                          <span key={m} className={`mini-nmm mini-nmm--${NMM_LABELS[m].tone}`}>
-                            {NMM_LABELS[m].badge}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <p className="cue-source">{cue.source_text}</p>
-                    <div className="cue-tokens">
-                      {cue.gloss_tokens.map((tok, ti) => {
-                        const tokActive =
-                          currentTime >= tok.start_sec && currentTime <= tok.end_sec;
-                        return (
-                          <button
-                            key={`${cue.id}-${ti}-${tok.gloss}`}
-                            type="button"
-                            className={`gloss-token-btn gloss-token-btn--${tok.token_type} ${tokActive ? 'is-active' : ''}`}
-                            onClick={() => seekTo(tok.start_sec + 0.02)}
-                            title={`${tok.source_word} (${tok.token_type}, ${tok.pose_source})`}
-                          >
-                            {tok.gloss}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </section>}
-
-        {/* RIGHT COLUMN: Tabbed Inspector Rail */}
-        <aside className="controls-column" aria-label="Studio controls">
-          <nav className="inspector-tabs" role="tablist" aria-label="Studio panels">
+      <div className="studio-intro">
+        <div>
+          <p className="studio-eyebrow">Create / Studio</p>
+          <h2>Create a caption plan</h2>
+          <p>Prepare your script or timed captions, preview the motion and inspect the result.</p>
+        </div>
+        <div className="studio-boundary">
+          <AlertTriangle size={18} aria-hidden="true" />
+          <div><strong>{autoLiveEnabled ? 'Captured-only live preview' : 'Baseline Preview'}</strong><span>Signing not native-validated</span></div>
+        </div>
+      </div>
+      <div className="studio-tabs-wrap">
+        <nav className="inspector-tabs" role="tablist" aria-label="Studio panels" onKeyDown={(event) => {
+            const tabs: InspectorTab[] = ['script', 'live', 'avatar', 'export'];
+            const current = tabs.indexOf(activeTab);
+            const destination = event.key === 'ArrowRight' ? tabs[(current + 1) % tabs.length]
+              : event.key === 'ArrowLeft' ? tabs[(current + tabs.length - 1) % tabs.length]
+              : event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[tabs.length - 1] : null;
+            if (!destination) return;
+            event.preventDefault();
+            setActiveTab(destination);
+            document.getElementById(`tab-${destination}`)?.focus();
+          }}>
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'script'}
+              tabIndex={activeTab === 'script' ? 0 : -1}
               aria-controls="tab-panel-script"
               id="tab-script"
               className={`inspector-tab ${activeTab === 'script' ? 'is-active' : ''}`}
@@ -1210,6 +939,7 @@ export function App() {
               type="button"
               role="tab"
               aria-selected={activeTab === 'live'}
+              tabIndex={activeTab === 'live' ? 0 : -1}
               aria-controls="tab-panel-live"
               id="tab-live"
               className={`inspector-tab ${activeTab === 'live' ? 'is-active' : ''}`}
@@ -1222,6 +952,7 @@ export function App() {
               type="button"
               role="tab"
               aria-selected={activeTab === 'avatar'}
+              tabIndex={activeTab === 'avatar' ? 0 : -1}
               aria-controls="tab-panel-avatar"
               id="tab-avatar"
               className={`inspector-tab ${activeTab === 'avatar' ? 'is-active' : ''}`}
@@ -1234,6 +965,7 @@ export function App() {
               type="button"
               role="tab"
               aria-selected={activeTab === 'export'}
+              tabIndex={activeTab === 'export' ? 0 : -1}
               aria-controls="tab-panel-export"
               id="tab-export"
               className={`inspector-tab ${activeTab === 'export' ? 'is-active' : ''}`}
@@ -1243,7 +975,16 @@ export function App() {
               <span>Export</span>
             </button>
           </nav>
+      </div>
 
+      <main className="studio-grid">
+        {/* RIGHT COLUMN: Tabbed Inspector Rail */}
+        <aside className="controls-column" aria-label="Studio controls" data-active-tab={activeTab}>
+          <div className="studio-section-heading">
+            <span aria-hidden="true" className="studio-step">01</span>
+            <div><h2>{activeTab === 'script' ? 'Input' : activeTab === 'live' ? 'Live' : activeTab === 'avatar' ? 'Avatar & video' : 'Export'}</h2>
+              <p>{activeTab === 'script' ? 'Start from a script or subtitles.' : activeTab === 'live' ? 'Review finalized live captions and preview eligible clips.' : activeTab === 'avatar' ? 'Use local media for the preview.' : 'Download caption assets or export an overlay.'}</p></div>
+          </div>
           {/* SCRIPT TAB */}
           {activeTab === 'script' && (
             <div
@@ -1254,7 +995,7 @@ export function App() {
             >
               <div className="panel">
                 <div className="panel-head">
-                  <h2>Demo Languages</h2>
+                  <h3>Demo language</h3>
                   <span className="panel-meta">22 Indic via API</span>
                 </div>
                 <div className="preset-grid">
@@ -1263,6 +1004,7 @@ export function App() {
                       key={sample.id}
                       type="button"
                       className={`preset-chip ${selectedPreset === sample.id ? 'is-active' : ''}`}
+                      aria-pressed={selectedPreset === sample.id}
                       onClick={() => handleSelectPreset(sample.id)}
                     >
                       <span className="preset-native">{sample.nativeName}</span>
@@ -1270,15 +1012,12 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <p className="helper-note">
-                  All 22 scheduled Indian languages are supported via <code>packages/pipeline</code>{' '}
-                  (IndicLID + IndicTrans2 pivot MT).
-                </p>
+                <p className="helper-note">Four built-in demos. Other scheduled Indic languages require the configured Pipeline API.</p>
               </div>
 
               <div className="panel">
                 <div className="panel-head">
-                  <h2>Script &amp; Subtitles</h2>
+                  <h3>Script or subtitles</h3>
                   <label
                     className={`api-toggle ${apiState === 'online' ? 'is-online' : ''}`}
                     title={
@@ -1310,6 +1049,7 @@ export function App() {
                   </label>
                 </div>
 
+                <p className="studio-api-state" role="status">{!usePipelineApi ? 'Local planner · API off' : apiState === 'online' ? 'API connected' : apiState === 'checking' ? 'Checking API connection' : apiState === 'offline' ? 'API unavailable · local fallback' : 'API enabled · not checked'}</p>
                 <textarea
                   className="script-textarea"
                   rows={6}
@@ -1332,12 +1072,12 @@ export function App() {
 
                   <label className="btn btn--secondary file-btn">
                     <Upload size={14} />
-                    <span>.srt / .vtt</span>
+                    <span>Import file</span>
                     <input
                       type="file"
                       accept=".srt,.vtt,.txt"
                       onChange={handleSubtitleUpload}
-                      hidden
+                      className="studio-file-input" aria-label="Import SRT, VTT or TXT file"
                     />
                   </label>
                 </div>
@@ -1421,7 +1161,7 @@ export function App() {
                     {vrmFile ? vrmFile.name : 'Drop a .vrm avatar or click to browse'}
                   </span>
                   <span className="dropzone-sub">Processed locally in WebGL · embedded resources only</span>
-                  <input type="file" accept=".vrm" onChange={handleVrmUpload} hidden />
+                  <input type="file" accept=".vrm" onChange={handleVrmUpload} className="studio-file-input" aria-label="Upload local VRM avatar" />
                 </label>
 
                 <button type="button" className="btn btn--ghost" onClick={() => { setVrmFile(null); setUseLocalMount(true); }}>
@@ -1469,7 +1209,7 @@ export function App() {
                     {videoName ? videoName : 'Upload a video to preview PiP overlay'}
                   </span>
                   <span className="dropzone-sub">Synced via requestVideoFrameCallback · Never uploaded</span>
-                  <input type="file" accept="video/*" onChange={handleVideoUpload} hidden />
+                  <input type="file" accept="video/*" onChange={handleVideoUpload} className="studio-file-input" aria-label="Upload background video" />
                 </label>
                 {videoUrl && (
                   <button type="button" className="btn btn--ghost" onClick={handleClearVideo}>
@@ -1559,6 +1299,323 @@ export function App() {
             </div>
           )}
         </aside>
+        {/* Preview stage and playback controls */}
+        {activeTab === 'live' && autoLiveEnabled ? <LiveAvatarViewport queue={liveQueue} onDisable={()=>setAutoLivePreview(false)}/> : <section className="stage-column studio-preview-card" aria-label="Caption box preview stage">
+          <div className="studio-section-heading">
+            <span className="studio-step" aria-hidden="true">02</span>
+            <div><h2>Preview</h2><p>{plan.source_language_label} · {avatarStatus.mode === 'vrm' ? 'Local avatar' : 'Built-in signer'}</p></div>
+          </div>
+          <div className="studio-preview-layout">
+          <div
+            className={`stage-viewport ${videoUrl ? 'has-video' : ''}`}
+          >
+            <div className="stage-hud-top">
+              <span className="stage-hud-pill">
+                <span className="status-dot status-dot--live" aria-hidden="true" />
+                {avatarStatus.error ? 'AVATAR FALLBACK' : isPlaying ? 'PLAYING' : isRigReady ? 'READY' : 'LOADING RIG'}
+              </span>
+              <span className="stage-hud-pill stage-hud-pill--mono">
+                {plan.fps} fps · {formatClock(plan.duration_sec)} · {plan.cues.length} cues
+              </span>
+            </div>
+
+            {!videoUrl && educatorPlaybackError && <div className="notice-banner notice-banner--amber" role="alert">{educatorPlaybackError}</div>}
+            {videoUrl && (
+              <video
+                key={videoUrl}
+                ref={handleVideoRef}
+                src={videoUrl}
+                className="base-video"
+                playsInline
+                onLoadedMetadata={e => handleEducatorMetadata(e.currentTarget)}
+                onEnded={() => setIsPlaying(false)}
+                onError={e=>handleEducatorVideoError(e.currentTarget)}
+                onTimeUpdate={(e) => {
+                  if (!isPlaying) {
+                    const t = e.currentTarget.currentTime;
+                    currentTimeRef.current = t;
+                    setCurrentTime(t);
+                    stageRef.current?.renderTimeExact(t, true);
+                  }
+                }}
+              />
+            )}
+
+            {videoUrl && pipEnabled ? (
+              <div
+                className={`pip-anchor studio-pip-${boxSize.toLowerCase()}`}
+                style={{ '--studio-pip-right': `${pipOffset.x}px`, '--studio-pip-bottom': `${pipOffset.y}px` } as React.CSSProperties}
+              >
+                <div
+                  className="pip-drag-handle"
+                  role="button" tabIndex={0} aria-label="Reposition overlay using arrow keys or drag"
+                  onKeyDown={(event) => {
+                    const movements: Record<string, [number, number]> = { ArrowLeft: [16, 0], ArrowRight: [-16, 0], ArrowUp: [0, 16], ArrowDown: [0, -16] };
+                    const movement = movements[event.key];
+                    if (!movement) return;
+                    event.preventDefault();
+                    setPipOffset(offset => ({ x: Math.max(8, Math.min(480, offset.x + movement[0])), y: Math.max(8, Math.min(340, offset.y + movement[1])) }));
+                  }}
+                  onPointerDown={handlePipPointerDown}
+                  onPointerMove={handlePipPointerMove}
+                  onPointerUp={handlePipPointerUp}
+                  title="Drag to reposition caption box"
+                >
+                  <GripHorizontal size={14} />
+                  <span>PiP Overlay · {boxSize}</span>
+                </div>
+                <CaptionBoxStage
+                  ref={stageRef}
+                  plan={plan}
+                  currentTimeRef={currentTimeRef}
+                  isPlaying={isPlaying}
+                  playbackRate={playbackRate}
+                  videoElement={videoEl}
+                  vrmFile={vrmFile}
+                  exportMode={false}
+                  boxSize={boxSize}
+                  showGloss={showGloss}
+                  showNmm={showNmm}
+                  showMotionTrails={showMotionTrails}
+                  handClarityMode={handClarityMode}
+                  defaultAvatarUrl={selectedAvatarUrl}
+                  onTimeUpdate={setCurrentTime}
+                  onEnded={() => setIsPlaying(false)}
+                  onAvatarInfoChange={setAvatarStatus}
+                  onReadyChange={setIsRigReady}
+                />
+              </div>
+            ) : (
+              <div className="stage-centered">
+                <div className="stage-spotlight" aria-hidden="true" />
+                <div className="stage-checkerboard" aria-hidden="true" />
+                <CaptionBoxStage
+                  ref={stageRef}
+                  plan={plan}
+                  currentTimeRef={currentTimeRef}
+                  isPlaying={isPlaying}
+                  playbackRate={playbackRate}
+                  videoElement={null}
+                  vrmFile={vrmFile}
+                  exportMode={false}
+                  boxSize={boxSize}
+                  showGloss={showGloss}
+                  showNmm={showNmm}
+                  showMotionTrails={showMotionTrails}
+                  handClarityMode={handClarityMode}
+                  defaultAvatarUrl={selectedAvatarUrl}
+                  onTimeUpdate={setCurrentTime}
+                  onEnded={() => setIsPlaying(false)}
+                  onAvatarInfoChange={setAvatarStatus}
+                  onReadyChange={setIsRigReady}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="studio-source-panel">
+            <p className="studio-eyebrow">Preview signer</p>
+            <strong>{avatarStatus.mode === 'vrm' ? avatarStatus.name : 'Built-in'}</strong>
+            <p>{avatarStatus.mode === 'vrm' ? 'Local preview · verify model rights' : 'Articulated preview signer'}</p>
+            <p className="studio-plan-meta"><span>Plan source</span><span>{plan.translation_backend}</span></p>
+            <p className="studio-plan-meta"><span>Plan version</span><span>{plan.version}</span></p>
+            {videoUrl && (!captionAssociation || captionAssociation.videoUrl !== videoUrl || captionAssociation.plan !== plan) && <p className="studio-timing-warning" role="status">Load matching timed captions for this video; sample captions are not automatically synchronized.</p>}
+            <div className="studio-source-warning"><AlertTriangle size={16} aria-hidden="true" /><div><strong>Experimental preview</strong><p>Not native-validated. Do not use as an ISL interpretation.</p></div></div>
+          </div>
+          </div>
+          {/* Playback controls */}
+          <div className="transport-dock" aria-label="Preview playback controls">
+            <div className="transport-bar">
+              <div className="scrubber-wrap">
+                <span className="mono-time">{formatClock(currentTime)}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={plan.duration_sec}
+                  step={0.01}
+                  value={Math.min(currentTime, plan.duration_sec)}
+                  onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
+                  className="scrubber"
+                  style={{ '--progress': `${progressPct}%` } as React.CSSProperties}
+                  aria-label="Seek timeline"
+                />
+                <span className="mono-time mono-time--dim">{formatClock(plan.duration_sec)}</span>
+              </div>
+
+              <div className="transport-buttons">
+                <button
+                  type="button"
+                  className="btn btn--primary btn--play"
+                  onClick={handlePlayPause}
+                  aria-label={isPlaying ? 'Pause playback' : 'Play caption box'}
+                >
+                  {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+                  <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  onClick={handleReset}
+                  aria-label="Reset to start"
+                  title="Reset to start"
+                >
+                  <RotateCcw size={15} />
+                </button>
+              </div>
+
+              <div className="transport-options">
+                <label className="sr-only" htmlFor="speed-select">Playback speed</label>
+                <select
+                  id="speed-select"
+                  className="compact-select"
+                  value={playbackRate}
+                  onChange={(e) => handleSpeedChange(Number.parseFloat(e.target.value))}
+                  aria-label="Playback speed"
+                >
+                  {SPEEDS.map((sp) => (
+                    <option key={sp} value={sp}>{sp}x</option>
+                  ))}
+                </select>
+
+                <div className="segmented" role="group" aria-label="Caption box size">
+                  {BOX_SIZES.map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      className={`seg-btn ${boxSize === sz ? 'is-active' : ''}`}
+                      aria-pressed={boxSize === sz}
+                      onClick={() => setBoxSize(sz)}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <details className="studio-preview-settings"><summary><SlidersHorizontal size={16} aria-hidden="true"/> Preview settings</summary>
+            <div className="toggle-strip">
+              <span className="toggle-strip-label">Overlays</span>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={showGloss} onChange={(e) => setShowGloss(e.target.checked)} />
+                <span>ISL Gloss</span>
+              </label>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={showNmm} onChange={(e) => setShowNmm(e.target.checked)} />
+                <span>NMM Badges</span>
+              </label>
+              <label className="toggle-chip">
+                <input
+                  type="checkbox"
+                  checked={showMotionTrails}
+                  onChange={(e) => setShowMotionTrails(e.target.checked)}
+                />
+                <span>Motion Trails</span>
+              </label>
+              <label className="toggle-chip">
+                <input
+                  type="checkbox"
+                  checked={handClarityMode}
+                  onChange={(e) => setHandClarityMode(e.target.checked)}
+                />
+                <span>Hand Clarity</span>
+              </label>
+              {videoUrl && (
+                <label className="toggle-chip">
+                  <input type="checkbox" checked={pipEnabled} onChange={(e) => setPipEnabled(e.target.checked)} />
+                  <span>Corner PiP</span>
+                </label>
+              )}
+              <button
+                type="button"
+                className="avatar-chip"
+                title={avatarTooltip}
+                onClick={() => setActiveTab('avatar')}
+              >
+                <UserRound size={12} />
+                <span className="avatar-chip-name">
+                  {avatarStatus.mode === 'vrm'
+                    ? avatarStatus.name
+                    : 'Built-in'}
+                </span>
+                {avatarStatus.mode === 'vrm' && (
+                  <span className="avatar-chip-license">
+                    Local
+                  </span>
+                )}
+              </button>
+            </div>
+            </details>
+          </div>
+
+        </section>}
+
+        {/* Interactive Gloss & NMM Timeline Inspector */}
+        {!(activeTab === 'live' && autoLiveEnabled) && (
+          <section className="panel inspector-panel studio-review" aria-label="Review cues">
+            <div className="panel-head">
+              <div className="panel-title-group">
+                <span className="studio-step" aria-hidden="true">03</span>
+                <h2>Review cues</h2>
+              </div>
+              <span className="panel-meta">{plan.cues.length} cues · {plan.fps} fps</span>
+            </div>
+            <p className="helper-note">Select a cue to seek. Gloss and facial markers are experimental.</p>
+            <div className="studio-cue-columns" aria-hidden="true"><span>Time range</span><span>Source caption</span><span>Demo gloss</span><span>NMM</span><span>Motion source</span></div>
+            <div className="cue-list">
+              {plan.cues.map((cue) => {
+                const isCueActive = cue.id === activeCueId;
+                return (
+                  <div
+                    key={cue.id}
+                    className={`cue-card ${isCueActive ? 'is-active' : ''}`}
+                  >
+                    <div className="cue-card-top">
+                      <button
+                        type="button"
+                        className="cue-jump-btn"
+                        onClick={() => seekTo(cue.start_sec)}
+                        aria-current={isCueActive ? 'true' : undefined}
+                      >
+                        <span className="cue-index">#{String(cue.index).padStart(2, '0')}</span>
+                        <span className="mono-time mono-time--dim">
+                          {formatClock(cue.start_sec)} – {formatClock(cue.end_sec)}
+                        </span>
+                      </button>
+                      <div className="cue-nmm-list">
+                        {cue.nmm_markers.map((m) => (
+                          <span key={m} className={`mini-nmm mini-nmm--${NMM_LABELS[m].tone}`}>
+                            {NMM_LABELS[m].badge}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="cue-source">{cue.source_text}</p>
+                    <div className="cue-tokens">
+                      {cue.gloss_tokens.map((tok, ti) => {
+                        const tokActive =
+                          currentTime >= tok.start_sec && currentTime <= tok.end_sec;
+                        return (
+                          <button
+                            key={`${cue.id}-${ti}-${tok.gloss}`}
+                            type="button"
+                            className={`gloss-token-btn gloss-token-btn--${tok.token_type} ${tokActive ? 'is-active' : ''}`}
+                            onClick={() => seekTo(tok.start_sec + 0.02)}
+                            title={`${tok.source_word} (${tok.token_type}, ${tok.pose_source})`}
+                            aria-pressed={tokActive}
+                          >
+                            {tok.gloss}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="studio-cue-motion">{Array.from(new Set(cue.gloss_tokens.map(tok => tok.pose_source))).map(source => source === 'procedural_baseline' ? 'Procedural' : source === 'lexicon' ? 'Captured · unvalidated' : source === 'fingerspell_placeholder' ? 'Text only' : source).join(' / ') || 'No motion source'}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );
