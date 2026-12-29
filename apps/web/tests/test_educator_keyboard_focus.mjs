@@ -33,9 +33,17 @@ try {
   // Pointer activation follows the same navigation without leaving a lost focus.
   await enter.click();await heading.waitFor(wait);assert.ok(await heading.evaluate(x=>x===document.activeElement));assert.equal(new URL(page.url()).searchParams.get('view'),'educator');
   await back.click();await enter.waitFor(wait);assert.ok(await enter.evaluate(x=>x===document.activeElement));assert.equal(new URL(page.url()).searchParams.has('view'),false);
-  await page.goto(base+'/learn');await page.getByTestId('learn-empty').waitFor(wait);
+  // Switching from a software-WebGL preview can take longer than the network load.
+  // Keep the complete load and readiness assertion; allow the same 90s budget as Studio QA.
+  await page.goto(base+'/learn',{waitUntil:'load',timeout:90000});await page.getByTestId('learn-empty').waitFor(wait);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'no Learn overflow');
-  for(let i=0;i<5;i++){await page.keyboard.press('Tab');assert.ok(await page.evaluate(()=>document.activeElement?.tagName==='A'&&document.activeElement?.matches(':focus-visible')),'Learn links keyboard reachable');}
+  // Five original links remain reachable in order, plus the new non-media theme control.
+  const learnFocus=['A','BUTTON','A','A','A','A'];
+  for(const tag of learnFocus){
+   await page.keyboard.press('Tab');
+   assert.ok(await page.evaluate(expected=>document.activeElement?.tagName===expected&&document.activeElement?.matches(':focus-visible'),tag),'Learn links and theme control keyboard reachable');
+   if(tag==='BUTTON')assert.match(await page.evaluate(()=>document.activeElement?.getAttribute('aria-label')),/^Switch to (Night|Day) mode$/);
+  }
   assert.deepEqual(faults,[]);await page.close();
   console.log(`Actual Chromium ${width}px educator keyboard transition, CC/ISL, splitter, settings and Learn focus/geometry passed.`);
  }

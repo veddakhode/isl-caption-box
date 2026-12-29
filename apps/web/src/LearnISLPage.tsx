@@ -1,4 +1,6 @@
-import { ArrowLeft, ArrowUpRight, BookOpen, ShieldCheck } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowLeft, ArrowUpRight, BookOpen, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { persistStudioTheme, readStudioTheme } from './studioTheme.ts';
 import './learnISL.css';
 
 // Only a static empty state. No lesson registry, user progress, avatar, media,
@@ -8,14 +10,25 @@ export function isLearnRoute(pathname: string): boolean {
 }
 
 export function LearnISLPage() {
+  const [theme, setTheme] = useState(readStudioTheme);
+  const toggleTheme = () => {
+    const next = theme === 'day' ? 'night' : 'day';
+    setTheme(next);
+    persistStudioTheme(next);
+  };
   return (
-    <div className="learn-shell" data-testid="learn-page">
+    <div className="learn-shell" data-learn-theme={theme} data-testid="learn-page">
       <header className="learn-header">
         <a className="learn-brand" href="/" aria-label="SignSaath Studio">
           <span className="learn-brand-mark" aria-hidden="true"><BookOpen size={21} /></span>
           <span>SignSaath</span>
         </a>
         <nav aria-label="Product navigation" className="learn-nav">
+          <button type="button" className="learn-theme-icon-btn" onClick={toggleTheme}
+            aria-label={theme === 'day' ? 'Switch to Night mode' : 'Switch to Day mode'}
+            title={theme === 'day' ? 'Switch to Night mode' : 'Switch to Day mode'}>
+            {theme === 'day' ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+          </button>
           <span aria-current="page">Learn ISL</span>
           <a href="/"><ArrowLeft size={16} aria-hidden="true" /> Studio</a>
         </nav>

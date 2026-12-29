@@ -30,7 +30,18 @@ try{
       ['https://islrtc.nic.in/online-basic-isl-course-in-self-learning-mode/','_blank','noopener noreferrer'],
       ['https://islrtc.nic.in/isl-dictionary/','_blank','noopener noreferrer']
     ]);
-    assert.equal(await page.getByRole('button').count(),0);
+    assert.equal(await page.getByRole('button').count(),1);
+    const theme=page.getByRole('button',{name:'Switch to Night mode',exact:true});
+    await theme.focus();await page.keyboard.press('Enter');
+    const switchBack=page.getByRole('button',{name:'Switch to Day mode',exact:true});
+    assert.ok(await switchBack.evaluate(e=>e===document.activeElement));
+    assert.equal(await page.getByTestId('learn-page').getAttribute('data-learn-theme'),'night');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('signsaath.studio.theme')),'night');
+    await page.reload({waitUntil:'load'});
+    assert.equal(await page.getByTestId('learn-page').getAttribute('data-learn-theme'),'night');
+    await page.getByRole('button',{name:'Switch to Day mode',exact:true}).click();
+    assert.equal(await page.getByTestId('learn-page').getAttribute('data-learn-theme'),'day');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
     console.log('Learn empty route verified',width,height,route);
     if(process.env.ISL_LEARN_SCREENSHOT&&width===390)await page.screenshot({path:process.env.ISL_LEARN_SCREENSHOT,fullPage:true});

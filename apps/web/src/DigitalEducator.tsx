@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type RefObject } from 'react';
-import { AlertTriangle, BookOpen, Captions, ChevronLeft, Film, GripHorizontal, GripVertical, Hand, Maximize, Minimize, Pause, Play, RotateCcw, Settings2, Upload, Volume2, VolumeX } from 'lucide-react';
+import { AlertTriangle, BookOpen, Captions, ChevronLeft, Film, GripHorizontal, GripVertical, Hand, Maximize, Minimize, Moon, Pause, Play, RotateCcw, Settings2, Sun, Upload, Volume2, VolumeX } from 'lucide-react';
 import type { CaptionPlan } from './types.ts';
 import { clampShare, defaultEduLayout, persistEduLayout, portraitMediaBounds, presetVideoShare, readEduLayout, type EduPreset } from './educatorLayout.ts';
+import { mountStudioGrainCanvas, type StudioTheme } from './studioTheme.ts';
 import './digitalEducator.css';
 
 interface Props {
+  theme?: StudioTheme;
+  onToggleTheme?: () => void;
   headingRef: RefObject<HTMLHeadingElement>;
   plan: CaptionPlan;
   planUsable: boolean;
@@ -52,8 +55,15 @@ const clock = (t: number) => {
 };
 
 export function DigitalEducator(p: Props) {
+  const activeTheme: StudioTheme = p.theme ?? 'day';
   const rootRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
+  const noiseCanvasRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = noiseCanvasRef.current;
+    if (!canvas) return;
+    return mountStudioGrainCanvas(canvas);
+  }, []);
   const [preferences,setPreferences]=useState(readEduLayout);
   const [gridWidth,setGridWidth]=useState(0);
   const precedingSplit=useRef(60);
@@ -121,11 +131,27 @@ export function DigitalEducator(p: Props) {
   };
   const resetLayouts=()=>setPreferences(defaultEduLayout());
   const captionText = cc && cue ? cue.source_text : cc ? (!p.planUsable ? 'Load matching timed captions for this lesson. Sample captions are not automatically synchronized.' : 'No timed caption at this point.') : 'Captions are off.';
+  const eduSpeechPaused = p.playing && !cue;
   return (
-    <div className={`educator-shell ${immersive ? "edu-immersive" : ""}`} ref={rootRef} data-testid="educator-view">
+    <div className={`educator-shell ${immersive ? "edu-immersive" : ""} ${p.playing ? "is-speech-active" : ""} ${eduSpeechPaused ? "is-speech-paused" : ""}`} data-educator-theme={activeTheme} ref={rootRef} data-testid="educator-view">
+      <canvas ref={noiseCanvasRef} className="edu-bg-noise-canvas" aria-hidden="true" />
+      <div className="edu-voice-aurora" aria-hidden="true" />
       <header className="edu-header">
-        <div className="edu-brand"><span className="edu-brand-mark" aria-hidden="true"><BookOpen size={22}/></span><div><strong>SignSaath</strong><span>Digital Educator · Learning preview</span></div></div>
-        <button className="edu-button edu-quiet" onClick={p.onStudio}><ChevronLeft size={18}/> Studio</button>
+        <div className="edu-brand"><span className="edu-brand-mark" aria-hidden="true"><BookOpen size={20}/></span><div><strong>SignSaath</strong><span>Digital Educator · Learning preview</span></div></div>
+        <div className="edu-header-actions">
+          {p.onToggleTheme && (
+            <button
+              type="button"
+              className="edu-theme-icon-btn"
+              onClick={p.onToggleTheme}
+              aria-label={activeTheme === 'day' ? 'Switch to Night mode' : 'Switch to Day mode'}
+              title={activeTheme === 'day' ? 'Switch to Night mode' : 'Switch to Day mode'}
+            >
+              {activeTheme === 'day' ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+            </button>
+          )}
+          <button className="edu-button edu-quiet" onClick={p.onStudio}><ChevronLeft size={18}/> Studio</button>
+        </div>
       </header>
       <main className="edu-main">
         <div className="edu-title-row">
