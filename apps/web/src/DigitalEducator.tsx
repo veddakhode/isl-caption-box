@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { AlertTriangle, BookOpen, Captions, ChevronLeft, Film, GripHorizontal, GripVertical, Hand, Maximize, Minimize, Pause, Play, RotateCcw, Settings2, Upload, Volume2, VolumeX } from 'lucide-react';
 import type { CaptionPlan } from './types.ts';
 import { clampShare, defaultEduLayout, persistEduLayout, portraitMediaBounds, presetVideoShare, readEduLayout, type EduPreset } from './educatorLayout.ts';
 import './digitalEducator.css';
 
 interface Props {
+  headingRef: RefObject<HTMLHeadingElement>;
   plan: CaptionPlan;
   planUsable: boolean;
   videoUrl: string | null;
@@ -128,7 +129,7 @@ export function DigitalEducator(p: Props) {
       </header>
       <main className="edu-main">
         <div className="edu-title-row">
-          <div className="edu-title"><p className="edu-eyebrow">ACCESSIBLE LEARNING PLAYER</p><h1>{p.videoName ? p.videoName.replace(/\.[^.]+$/, '') : 'Lesson preview'}</h1><p className="edu-subtitle">Watch, read, and preview signing together.</p></div>
+          <div className="edu-title"><p className="edu-eyebrow">ACCESSIBLE LEARNING PLAYER</p><h1 ref={p.headingRef} tabIndex={-1}>{p.videoName ? p.videoName.replace(/\.[^.]+$/, '') : 'Lesson preview'}</h1><p className="edu-subtitle">Watch, read, and preview signing together.</p></div>
 
         </div>
         <div className="edu-workspace">
