@@ -21,8 +21,11 @@ async function checkLayout(page,width){
  assert.ok(dimensions.doc<=width+1&&dimensions.body<=width+1,JSON.stringify(dimensions));
  const cards=await page.locator('.controls-column,.studio-preview-card,.studio-review').evaluateAll(els=>els.map(e=>{const {left,top,width,height}=e.getBoundingClientRect();return {left,top,width,height}}));
  assert.equal(cards.length,3);
- assert.ok(width>=861?cards[0].left<cards[1].left:cards[0].top<cards[1].top,JSON.stringify(cards));
- assert.ok(cards[2].top>=Math.max(cards[0].top+cards[0].height,cards[1].top+cards[1].height)-1,JSON.stringify(cards));
+ assert.ok(cards[0].top < cards[1].top && cards[1].top < cards[2].top,JSON.stringify(cards));
+ assert.ok(Math.abs(cards[0].left-cards[1].left)<=2&&Math.abs(cards[1].left-cards[2].left)<=2,JSON.stringify(cards));
+ assert.ok(Math.abs(cards[0].width-cards[1].width)<=2&&Math.abs(cards[1].width-cards[2].width)<=2,JSON.stringify(cards));
+ assert.ok(cards[1].top-(cards[0].top+cards[0].height)<=4 && cards[2].top-(cards[1].top+cards[1].height)<=20,JSON.stringify(cards));
+ console.log('V3 geometry',width,JSON.stringify(cards));
 }
 async function colorPair(page,selector){
  return page.locator(selector).first().evaluate(e=>{const c=getComputedStyle(e);return [c.color,c.backgroundColor]});
@@ -51,7 +54,7 @@ try{
    assert.ok(contrast(...border)>=3,`${t}: control border ${JSON.stringify(border)}`);
    const transition=await page.locator('.action-row .btn--primary').evaluate(e=>getComputedStyle(e).transitionDuration);
    assert.equal(transition,'0s');
-   if(screenshots&&width!==320){await theme.evaluate(e=>e.blur());await page.screenshot({path:path.join(screenshots,`Studio-${t}-${width}.png`),fullPage:true,timeout:90000});}
+   if(screenshots){await theme.evaluate(e=>e.blur());await page.screenshot({path:path.join(screenshots,`Studio-${t}-${width}.png`),fullPage:true,timeout:90000});}
    console.log(`Studio ${width}px ${t} layout and contrast passed.`);
   }
   // Local persistence and invalid values fail closed to the approved default.
@@ -59,6 +62,19 @@ try{
   await page.evaluate(()=>localStorage.setItem('signsaath.studio.theme','invalid'));
   await page.reload({waitUntil:'domcontentloaded'});assert.equal(await theme.inputValue(),'quiet-teal');
   await page.waitForFunction(()=>window.__ISL_EXPORT_API__?.getState().ready,undefined,wait);
+  const edit=page.getByRole('button',{name:'Edit script',exact:true});
+  await edit.focus();await page.keyboard.press('Enter');
+  assert.ok(await page.getByLabel('Script or subtitle text').evaluate(e=>e===document.activeElement));
+  const back=page.getByRole('button',{name:'Back to preview',exact:true});
+  await back.focus();await page.keyboard.press('Enter');
+  assert.ok(await page.locator('.studio-preview-card .studio-section-heading h2').evaluate(e=>e===document.activeElement));
+  const firstCue=page.locator('.studio-review .cue-card').first();
+  assert.ok(await firstCue.locator('.cue-source').isVisible());
+  const marker=firstCue.locator('.studio-cue-details summary');
+  await marker.focus();await page.keyboard.press('Enter');
+  assert.ok(await firstCue.locator('.studio-cue-details').evaluate(e=>e.open));
+  assert.ok(await firstCue.locator('.cue-tokens').isVisible());
+  await marker.focus();await page.keyboard.press('Enter');
   const script=page.getByRole('tab',{name:'Script',exact:true});
   await script.focus();await page.keyboard.press('ArrowRight');
   assert.equal(await page.getByRole('tab',{name:'Live L4'}).getAttribute('aria-selected'),'true');
