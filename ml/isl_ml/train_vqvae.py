@@ -31,6 +31,7 @@ from .dataset import (
     guard_glosl_isl_access,
 )
 from .gloss_to_pose import cosine_warmup_lr
+from .heldout_training import add_heldout_arguments, prepare_heldout_dataset, checkpoint_sha256, require_new_output
 from .provenance import (
     ProvenanceReport,
     ProvenanceViolationError,
@@ -86,27 +87,38 @@ def _make_grad_scaler(torch: Any, *, enabled: bool) -> Any:
 
 def train_vqvae(args: argparse.Namespace) -> int:
     """Run real Stage-1 DisentangledPoseVQVAE training with provenance stamping."""
+    selected_dataset = prepare_heldout_dataset(args)
+    if selected_dataset is not None:
+        require_new_output(args.out)
     torch, _nn, _F = _require_torch()
-
-    report, source = _resolve_dataset_and_provenance(
-        track=args.track,
-        data_path=args.data,
-        data_source=args.data_source,
-    )
-
-    if source == "glosl-isl":
-        dataset: Any = GloslISLTarShardDataset(
-            args.data,
-            track=args.track,
-            max_frames=args.max_frames,
-            max_samples=args.max_samples,
-        )
+    if selected_dataset is not None:
+        torch.manual_seed(20261229)
     else:
-        dataset = LexiconManifestDataset(
-            args.data,
+        print("Warning: legacy training route; held-out selection is not enforced.", file=sys.stderr)
+
+    if selected_dataset is not None:
+        dataset = selected_dataset
+        report, source = dataset.provenance, "lexicon"
+    else:
+        report, source = _resolve_dataset_and_provenance(
             track=args.track,
-            max_frames=args.max_frames,
+            data_path=args.data,
+            data_source=args.data_source,
         )
+
+        if source == "glosl-isl":
+            dataset: Any = GloslISLTarShardDataset(
+                args.data,
+                track=args.track,
+                max_frames=args.max_frames,
+                max_samples=args.max_samples,
+            )
+        else:
+            dataset = LexiconManifestDataset(
+                args.data,
+                track=args.track,
+                max_frames=args.max_frames,
+            )
     if len(dataset) == 0:
         raise RuntimeError(f"Dataset '{args.data}' produced 0 usable training clips.")
 
@@ -195,6 +207,8 @@ def train_vqvae(args: argparse.Namespace) -> int:
         )
 
     out_path = Path(args.out)
+    if selected_dataset is not None:
+        require_new_output(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -202,6 +216,7 @@ def train_vqvae(args: argparse.Namespace) -> int:
             "temporal_contract": "true_frames_masked_v1",
             "landmark_contract": "observed_points_v1",
             "state_dict": model.state_dict(),
+            "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
             "training_track": report.training_track,
             "commercial_safe": report.commercial_safe,
             "datasets": list(report.datasets),
@@ -213,6 +228,9 @@ def train_vqvae(args: argparse.Namespace) -> int:
         out_path,
         report,
         extra={
+            "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
+            "checkpoint_sha256": checkpoint_sha256(out_path) if selected_dataset is not None else None,
+            "seed": 20261229 if selected_dataset is not None else None,
             "model_type": "DisentangledPoseVQVAE",
             "temporal_contract": "true_frames_masked_v1",
             "landmark_contract": "observed_points_v1",
@@ -273,6 +291,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp16")
     parser.add_argument("--device", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    add_heldout_arguments(parser)
     return parser
 
 
@@ -282,11 +301,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.dry_run:
         try:
-            report, source = _resolve_dataset_and_provenance(
-                track=args.track,
-                data_path=args.data,
-                data_source=args.data_source,
-            )
+            selected_dataset = prepare_heldout_dataset(args)
+            if selected_dataset is not None:
+                report, source = selected_dataset.provenance, "lexicon"
+            else:
+                report, source = _resolve_dataset_and_provenance(
+                    track=args.track,
+                    data_path=args.data,
+                    data_source=args.data_source,
+                )
         except (ProvenanceViolationError, FileNotFoundError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -301,6 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.dumps(
                 {
                     "mode": "dry_run_only_no_weights_written",
+                    "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
                     "data_source": source,
                     "checkpoint_target": Path(args.out).as_posix(),
                     "provenance": report.to_dict(),

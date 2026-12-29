@@ -37,6 +37,7 @@ from .dataset import (
     collate_holistic_batch,
     guard_glosl_isl_access,
 )
+from .heldout_training import add_heldout_arguments, prepare_heldout_dataset, checkpoint_sha256, require_new_output
 from .provenance import (
     ProvenanceReport,
     ProvenanceViolationError,
@@ -451,7 +452,14 @@ def _resolve_dataset_and_provenance(
 
 def train_gloss_to_pose(args: argparse.Namespace) -> int:
     """Run real Stage-2 Gloss-to-Pose training loop with provenance sidecar stamping."""
+    selected_dataset = prepare_heldout_dataset(args)
+    if selected_dataset is not None:
+        require_new_output(args.out)
     torch, _nn, _F = _require_torch()
+    if selected_dataset is not None:
+        torch.manual_seed(20261229)
+    else:
+        print("Warning: legacy training route; held-out selection is not enforced.", file=sys.stderr)
     if not args.vqvae_checkpoint:
         raise ValueError(
             "Real training requires --vqvae-checkpoint pointing to a trained Stage-1 "
@@ -464,13 +472,16 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"Stage-1 VQ-VAE checkpoint not found: {vq_ckpt_path}")
 
     # Load & verify provenance BEFORE opening any training shards.
-    report, source, _ = _resolve_dataset_and_provenance(
-        track=args.track,
-        data_path=args.data,
-        data_source=args.data_source,
-        max_frames=args.max_frames,
-        max_samples=args.max_samples,
-    )
+    if selected_dataset is not None:
+        report, source = selected_dataset.provenance, "lexicon"
+    else:
+        report, source, _ = _resolve_dataset_and_provenance(
+            track=args.track,
+            data_path=args.data,
+            data_source=args.data_source,
+            max_frames=args.max_frames,
+            max_samples=args.max_samples,
+        )
 
     # Also enforce Stage-1 VQ-VAE provenance sidecar matches track (prevent NC->commercial bleed!).
     vq_meta_path = vq_ckpt_path.with_name(f"{vq_ckpt_path.name}.meta.json")
@@ -487,7 +498,12 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
                 f"'{vq_ckpt_path}' is NOT commercial_safe (training_track={vq_meta.get('training_track')!r})."
             )
 
-    if source == "glosl-isl":
+    if selected_dataset is not None:
+        if (vq_meta.get("heldout_training") != selected_dataset.boundary
+                or vq_meta.get("checkpoint_sha256") != checkpoint_sha256(vq_ckpt_path)):
+            raise ValueError("Stage-1 checkpoint does not match reviewed training selection")
+        dataset = selected_dataset
+    elif source == "glosl-isl":
         dataset: Any = GloslISLTarShardDataset(
             args.data,
             track=args.track,
@@ -509,6 +525,9 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     vq_payload = torch.load(vq_ckpt_path, map_location=device, weights_only=True)
+    if selected_dataset is not None and (vq_payload.get("heldout_training") != selected_dataset.boundary
+            or vq_meta.get("checkpoint_sha256") != checkpoint_sha256(vq_ckpt_path)):
+        raise ValueError("Stage-1 checkpoint payload does not match reviewed training selection")
     if (vq_payload.get("temporal_contract") != "true_frames_masked_v1" or vq_payload.get("landmark_contract") != "observed_points_v1") and not getattr(args, "allow_legacy_vqvae", False):
         raise ValueError("Legacy VQ-VAE uses old padding or landmark-mask semantics; retrain Stage 1 or explicitly pass --allow-legacy-vqvae for experimental comparison.")
     vq_cfg = VQVAEConfig.from_dict(vq_payload["config"])
@@ -608,6 +627,8 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         print(f"epoch={epoch}/{args.epochs} avg_loss={avg_loss:.4f} last_lr={optimizer.param_groups[0]['lr']:.2e}")
 
     out_path = Path(args.out)
+    if selected_dataset is not None:
+        require_new_output(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
@@ -619,6 +640,7 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
             "vqvae_config": vq_cfg.to_dict(),
             "vocab": dataset.vocab.to_dict(),
             "state_dict": model.state_dict(),
+            "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
             "training_track": report.training_track,
             "commercial_safe": report.commercial_safe,
             "datasets": list(report.datasets),
@@ -630,6 +652,9 @@ def train_gloss_to_pose(args: argparse.Namespace) -> int:
         out_path,
         report,
         extra={
+            "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
+            "checkpoint_sha256": checkpoint_sha256(out_path) if selected_dataset is not None else None,
+            "seed": 20261229 if selected_dataset is not None else None,
             "model_type": "GlossToPoseTransformer",
             "temporal_contract": "true_frames_masked_v1",
             "landmark_contract": "observed_points_v1",
@@ -702,6 +727,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate provenance wall and print architecture + VRAM plan without requiring torch or writing weights.",
     )
+    add_heldout_arguments(parser)
     return parser
 
 
@@ -711,13 +737,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.dry_run:
         try:
-            report, source, _ = _resolve_dataset_and_provenance(
-                track=args.track,
-                data_path=args.data,
-                data_source=args.data_source,
-                max_frames=args.max_frames,
-                max_samples=args.max_samples,
-            )
+            selected_dataset = prepare_heldout_dataset(args)
+            if selected_dataset is not None:
+                report, source = selected_dataset.provenance, "lexicon"
+            else:
+                report, source, _ = _resolve_dataset_and_provenance(
+                    track=args.track,
+                    data_path=args.data,
+                    data_source=args.data_source,
+                    max_frames=args.max_frames,
+                    max_samples=args.max_samples,
+                )
         except (ProvenanceViolationError, FileNotFoundError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -736,6 +766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         output = {
             "mode": "dry_run_only_no_weights_written",
+            "heldout_training": selected_dataset.boundary if selected_dataset is not None else None,
             "data_source": source,
             "checkpoint_target": Path(args.out).as_posix(),
             "provenance": report.to_dict(),
