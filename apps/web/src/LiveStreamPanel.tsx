@@ -27,6 +27,7 @@ export interface LiveStreamPanelProps {
   onSelectClause?: (clause: StreamClause) => void;
   autoPreviewEnabled?: boolean;
   onAutoPreviewChange?: (enabled: boolean) => void;
+  onListeningChange?: (listening: boolean) => void;
   onStreamEvent?: (event: StreamEmissionEvent) => void;
   registerPlanRequester?: (requester: ((request: StreamPlanRequest, signal: AbortSignal) => Promise<StreamPlanResult>) | null) => void;
 }
@@ -255,7 +256,7 @@ export function LiveStreamPanel({
   maxWords = 16,
   wpm = 130,
   preferNeural = true,
-  onSelectClause, autoPreviewEnabled = false, onAutoPreviewChange, onStreamEvent, registerPlanRequester,
+  onSelectClause, autoPreviewEnabled = false, onAutoPreviewChange, onListeningChange, onStreamEvent, registerPlanRequester,
 }: LiveStreamPanelProps) {
   const headingId = useId();
   const langSelectId = useId();
@@ -295,6 +296,11 @@ export function LiveStreamPanel({
     registerPlanRequester?.(requestStreamPlan);
     return () => registerPlanRequester?.(null);
   }, [registerPlanRequester, requestStreamPlan]);
+
+  useEffect(() => {
+    onListeningChange?.(isListening);
+    return () => onListeningChange?.(false);
+  }, [isListening, onListeningChange]);
 
   const handleToggleAutoPreview = async () => {
     if (isBusy || !onAutoPreviewChange) return;
