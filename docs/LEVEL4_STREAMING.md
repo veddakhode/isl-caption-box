@@ -7,7 +7,7 @@ Level 4 upgrades `isl-caption-box` from offline/chunked caption planning to a li
 ```text
 Live Mic / Broadcast Audio (16 kHz PCM ring buffer + VAD chunking)
   └─▶ Streaming ASR (optional MIT installs)
-        ├─ ai4bharat/indic-conformer-600m-multilingual (22 scheduled Indic langs, 4-8 GB VRAM)
+        ├─ ai4bharat/indic-conformer-600m-multilingual (future reviewed integration; unavailable now)
         └─ faster-whisper (English / code-mixed fallback, CTranslate2 INT8/FP16, 1-4 GB VRAM)
   └─▶ packages/pipeline (FastAPI streaming layer)
         ├─ SOV Clause Lookahead Buffer (StreamingClauseBuffer: 1.0-2.2 s window + overlap dedup)
@@ -58,7 +58,7 @@ The token is a secret capability. Keep it in memory and send it only in JSON req
 
 ### `GET /api/streaming/capabilities`
 
-Returns current optional ASR/backend availability plus `default_max_buffer_sec`, `default_max_words`, and `l4_budget_p95_ms`. Availability probes and configured budget targets are not measured transcription or glass-to-glass performance. The `faster_whisper.model_dir` and `indic_conformer.model_dir` compatibility keys are always `null` to avoid leaking operator filesystem paths, private repository identifiers or malformed setting values. Use `model_configured` (existing local directory) and `available` instead; neither verifies weights or model quality. Explicit Faster-Whisper auto-download opt-in and internal adapter configuration are unchanged.
+Returns current optional ASR/backend availability plus `default_max_buffer_sec`, `default_max_words`, and `l4_budget_p95_ms`. Availability probes and configured budget targets are not measured transcription or glass-to-glass performance. The `faster_whisper.model_dir` and `indic_conformer.model_dir` compatibility keys are always `null` to avoid leaking operator filesystem paths, private repository identifiers or malformed setting values. Use `model_configured` (existing local directory) and `available` instead: Faster-Whisper availability is a complete local-assets/metadata probe or an explicit supported public-download opt-in without a configured directory, not verified load or model quality. A malformed or incomplete configured directory remains configured but unavailable; IndicConformer remains unavailable even with a directory and installed dependencies until a reviewed local architecture exists. The compatibility paths remain redacted.
 
 ### `POST /api/stream-chunk` or `WS /api/ws/stream`
 
@@ -129,25 +129,17 @@ packages\pipeline\.venv\Scripts\python.exe -m pip install faster-whisper
 packages/pipeline/.venv/bin/python -m pip install faster-whisper
 ```
 
-Runs via CTranslate2 (`int8` on CPU or `float16` on CUDA GPU; `~1–4 GB` VRAM depending on `small` / `medium` / `large-v3-turbo`).
+Runs via CTranslate2 (`int8` on CPU or `float16` on CUDA GPU; model-dependent resource requirements). The optional adapter is not wired to server-side PCM ingress. Use a trusted, reviewed local CTranslate2 directory with nonempty `model.bin`, `config.json`, `tokenizer.json`, and `vocabulary.json` or `vocabulary.txt`; the tokenizer model/vocabulary and the documented config token-ID arrays must be structurally valid. An optional `preprocessor_config.json` must be valid local metadata when present; when absent the loader passes explicit empty default settings rather than allowing a relative identifier-path lookup. Set `FASTER_WHISPER_MODEL_DIR` to that directory. Preserve original model/version/hash provenance and licenses separately. A directory or configuration probe is not proof that the model loaded, is safe on untrusted input, or transcribes accurately.
 
-### `ai4bharat/indic-conformer-600m-multilingual` (MIT — 22 scheduled Indic languages)
+The local adapter uses bounded configuration/tokenizer/vocabulary bytes and an opened regular weight-file handle with the documented `files` interface, plus `local_files_only=True`. No model-sized Python byte buffer is created; the handle closes after synchronous construction. This prevents Faster-Whisper's otherwise implicit missing-tokenizer lookup (which is not controlled by `local_files_only`). Missing, malformed, unreadable or incomplete assets fail closed; a configured but invalid directory never triggers a model-name fallback. Compatible installed Faster-Whisper and CTranslate2 versions must implement the documented `files` loader; older incompatible versions fail closed. This adapter is not a sandbox for arbitrary model or native runtime binaries. Use reviewed local models and dependencies; do not enable automatic retrieval merely to silence an error.
 
-```powershell
-# Windows (PowerShell) — requires accepting the HF gate once and setting $env:HF_TOKEN
-packages\pipeline\.venv\Scripts\python.exe -m pip install torch torchaudio transformers onnxruntime huggingface_hub
-$env:HF_TOKEN = "<YOUR_HF_TOKEN>"
-packages\pipeline\.venv\Scripts\python.exe -c "from transformers import AutoModel; AutoModel.from_pretrained('ai4bharat/indic-conformer-600m-multilingual', trust_remote_code=True)"
-```
+`FASTER_WHISPER_AUTO_DOWNLOAD=1` is a separate deliberate operator opt-in only when no local directory is configured. It accepts a fixed allowlist of known public Whisper aliases, downloads their designated public CTranslate2 repositories without an ambient Hub auth token, and then applies the same local file checks. Arbitrary repository IDs, URLs and failed local paths cannot reach that path. The opt-in is not used in automated tests, and does not establish a pinned release/provenance or commercial-use authorization. No model or audio is downloaded for the synthetic loader tests.
 
-```bash
-# macOS / Linux
-packages/pipeline/.venv/bin/python -m pip install torch torchaudio transformers onnxruntime huggingface_hub
-export HF_TOKEN="<YOUR_HF_TOKEN>"
-packages/pipeline/.venv/bin/python -c "from transformers import AutoModel; AutoModel.from_pretrained('ai4bharat/indic-conformer-600m-multilingual', trust_remote_code=True)"
-```
+Upstream primary references: [Faster-Whisper loader](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py), [download allowlist behavior](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/utils.py), [CTranslate2 Whisper `files` API](https://opennmt.net/CTranslate2/python/ctranslate2.models.Whisper.html).
 
-Never commit `HF_TOKEN` values to source control. Inference targets `4–8 GB` VRAM (`2–4 GB` for monolingual ~120M IndicConformer checkpoints).
+### `ai4bharat/indic-conformer-600m-multilingual` (future integration; unavailable)
+
+The advertised IndicConformer checkpoint requires custom model-repository Python via `auto_map` (see [upstream pinned config](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual/blob/1141948d96b5c3bffc6501b635d81bc188756cac/config.json) and [model card](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual)). A local copy does not make this code trusted; the generic adapter is fail-closed until a separately reviewed, pinned local architecture and validated weights are implemented. Do not run custom-model code as a setup shortcut, or install credentials merely to fetch it. A model path or dependency probe cannot make the adapter usable; there is no native-sign quality, speech coverage or latency guarantee. The generic adapter does not import Transformers or Torch, execute custom model code, or fetch a model.
 
 ## 5. OBS Browser Source & `scripts/stream_overlay.mjs`
 
